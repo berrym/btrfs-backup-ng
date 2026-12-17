@@ -1933,47 +1933,96 @@ sudo btrfs subvolume delete /mnt/btrfs-restore/home-20260104-120000
 
 #### Strategy 2: Restore and Rename with Btrfs Snapshots
 
-**Best for:** Full directory replacement while keeping a safety net
+**Best for:** Full replacement of a subvolume while keeping a safety net
 
-Use btrfs's native snapshot capability to create a backup of current state before replacing.
+The backup is received next to the live subvolume, checked, and swapped in by
+renaming. The old subvolume is kept, so rollback is the same rename in reverse.
+The renames are done through a mount of the top of the filesystem, because a
+mount point such as `/home` cannot itself be renamed.
+
+This works for any subvolume except the running root, which can only be
+replaced from a rescue system. Run steps 5 to 8 from a root console with
+nobody logged in to `/home`.
 
 ```bash
-# 1. Create a snapshot of your CURRENT state (safety net)
-sudo btrfs subvolume snapshot /home /home.before-restore
+# 1. Find the device and the subvolume behind /home. The commands below assume
+#    /dev/sdXN and a subvolume named "home"; substitute what this prints.
+findmnt -nvo SOURCE,FSROOT /home
 
-# 2. Restore the backup snapshot to a temporary location
-sudo btrfs-backup-ng restore /mnt/backup/home /mnt/btrfs-restore \
+# 2. List the subvolumes nested inside /home. A backup does not contain them
+#    (see "Nested subvolumes" below).
+sudo btrfs subvolume list -o /home
+
+# 3. Mount the top of the filesystem, restore next to the live subvolume, and
+#    check the result. /home stays in use.
+sudo mkdir -p /mnt/top
+sudo mount -o subvolid=5 /dev/sdXN /mnt/top
+sudo mkdir /mnt/top/restore
+sudo btrfs-backup-ng restore /mnt/backup/home /mnt/top/restore \
     --snapshot home-20260104-120000 \
-    --prefix "home-" \
-    --no-fs-checks
+    --prefix "home-"
+ls -la /mnt/top/restore/home-20260104-120000/
 
-# 3. Verify the restore looks correct
-ls -la /mnt/btrfs-restore/home-20260104-120000/
+# 4. A received snapshot is read-only. Take a writable snapshot of it.
+sudo btrfs subvolume snapshot /mnt/top/restore/home-20260104-120000 /mnt/top/home.new
 
-# 4. Rename current to old, restored to current. A received snapshot is
-#    read-only; make the new /home writable or nobody can log in.
-sudo mv /home /home.old
-sudo mv /mnt/btrfs-restore/home-20260104-120000 /home
-sudo btrfs property set /home ro false
+# 5. Unmount /home and anything mounted below it. If this reports "target is
+#    busy", stop here: run "sudo mount -a", close what is using /home, retry.
+sudo umount -R /home
 
-# 5. If everything works, clean up old versions later
-sudo btrfs subvolume delete /home.old
-sudo btrfs subvolume delete /home.before-restore
+# 6. Swap. Nothing is deleted.
+sudo mv -T /mnt/top/home /mnt/top/home.old
+sudo mv -T /mnt/top/home.new /mnt/top/home
 
-# 5b. If something went wrong, roll back:
-sudo mv /home /home.failed-restore
-sudo mv /home.before-restore /home
+# 7. Move across each nested subvolume that step 2 listed and that is still
+#    needed, for example:
+#    sudo mv -T /mnt/top/home.old/.snapshots /mnt/top/home/.snapshots
+
+# 8. Mount the replacement, and everything below it.
+sudo mount -a
 ```
 
+To roll back:
+
+```bash
+sudo umount -R /home
+# Move back each nested subvolume that step 7 moved, for example:
+#    sudo mv -T /mnt/top/home/.snapshots /mnt/top/home.old/.snapshots
+sudo mv -T /mnt/top/home /mnt/top/home.failed
+sudo mv -T /mnt/top/home.old /mnt/top/home
+sudo mount -a
+```
+
+Once the replacement has proved good, delete the old subvolume (any subvolume
+still nested inside it has to be deleted first):
+
+```bash
+sudo btrfs subvolume delete /mnt/top/home.old
+sudo umount /mnt/top
+```
+
+**Nested subvolumes:** a snapshot stops at a subvolume boundary, so nothing
+below a nested subvolume is in the backup, and after the swap it is still
+inside `home.old`. If `/etc/fstab` mounts one of them by path, such as
+`subvol=home/.snapshots`, it has to be moved in step 7 or that mount fails,
+which can stop the next boot. Create its parent directory first if the backup
+does not have it. A read-only snapshot cannot be moved this way. Snapshots
+kept in a plain directory inside the volume, which is where btrfs-backup-ng
+puts them by default, therefore stay in `home.old` and go when it is deleted.
+
+**`subvolid=` in `/etc/fstab`:** an entry that mounts `/home` by `subvolid=`
+still names the old subvolume after the swap. Change it to `subvol=` before
+step 8.
+
 **Pros:**
-- Full replacement with automatic rollback option
-- Uses btrfs efficiency (snapshots are instant, space-efficient)
-- Clear before/after comparison possible
+- Full replacement with a rollback that is two renames
+- The backup is received and checked while `/home` is still in use
+- The old subvolume is kept until it is deleted deliberately
 
 **Cons:**
-- Requires understanding of btrfs subvolume management
-- Need to handle mount points if /home is a separate subvolume
-- May require reboot or remount for mount point changes
+- `/home` has to be unmounted for the swap
+- Nested subvolumes have to be moved by hand
+- Needs room for the restored copy beside the live data
 
 #### Strategy 3: Manual Btrfs Send/Receive
 
@@ -2037,7 +2086,7 @@ deliver-then-swap ordering and the same rollback.
 | Strategy | Safety | Speed | Disk Space | Complexity | Best For |
 |----------|--------|-------|------------|------------|----------|
 | Temporary location | Highest | Slow | Requires extra | Low | File recovery, verification |
-| Rename with snapshots | High | Medium | Minimal extra | Medium | Full replacement with rollback |
+| Rename with snapshots | High | Medium | Requires extra | Medium | Full replacement with rollback |
 | Manual btrfs commands | Medium | Fast | Minimal | High | Advanced users, scripting |
 | In-place restore | -- | -- | -- | -- | Not available in this release; the command refuses |
 
