@@ -1247,6 +1247,8 @@ class TestHandleBackup:
         target = MagicMock(number=5)
 
         def fake_plan(wrappers, view, only=None, **k):
+            # The source is asked how its snapshots are related, as a full sync does.
+            assert k["lineage"] is only.endpoint.subvolume_parents
             # Planner selects an older wrapper as the incremental parent of the target.
             parent_w = next(w for w in wrappers if w is not only)
             return [(only, parent_w)]

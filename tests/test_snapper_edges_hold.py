@@ -491,7 +491,7 @@ class TestOneWriterIntoALocalTarget:
         monkeypatch.setattr(ops, "_snapper_dest_view", lambda d: SimpleNamespace())
         monkeypatch.setattr(
             "btrfs_backup_ng.core.planning.plan_transfer_sequence",
-            lambda w, v, only=None: [(wrapper, None)],
+            lambda w, v, only=None, lineage=None: [(wrapper, None)],
         )
         seen = {}
 

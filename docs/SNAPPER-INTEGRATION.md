@@ -240,7 +240,8 @@ Source                          Destination
    (`received_uuid`) each carries
 2. **Match by identity**, never by snapper number (snapper reuses numbers after
    a prune): a local snapshot whose copy is already there is skipped, and the
-   newest older snapshot whose copy is there is the parent
+   newest older snapshot whose copy is there is the parent, unless the subvolume
+   was rolled back since: then an older one from its own history is preferred
 3. **Use it as the parent** for `btrfs send -p`, or send in full when there is none
 4. **Check what arrived** after each transfer: the slot's `received_uuid` must be
    the identity the stream carried

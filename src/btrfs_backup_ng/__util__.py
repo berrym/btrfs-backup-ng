@@ -338,21 +338,32 @@ class Snapshot:
         return None
 
 
-def parse_subvolume_list(output: str) -> list[dict[str, str]]:
-    """Parse ``btrfs subvolume list -o -u -R`` output into per-subvolume identity.
+def _listed_uuid(value: str) -> str:
+    """A uuid as ``btrfs`` printed it, or "" for one that is not set.
 
-    Returns a list of dicts ``{'name', 'uuid', 'received_uuid', 'path'}``. Parsed
-    token-wise (locating the ``uuid`` / ``received_uuid`` / ``path`` markers) rather than
-    by fixed column position, so it tolerates btrfs-progs version differences in column
-    ordering and spacing. An unset value (``-``) becomes an empty string. ``name`` is the
-    final path component (the on-disk snapshot name). Unparseable lines are skipped.
+    btrfs-progs prints an unset uuid as ``-``; the field itself is sixteen zero
+    bytes, so an all-zero uuid is unset too and never names a subvolume.
+    """
+    return value if value.strip("0-") else ""
+
+
+def parse_subvolume_list(output: str) -> list[dict[str, str]]:
+    """Parse ``btrfs subvolume list`` output into per-subvolume identity.
+
+    Returns a list of dicts ``{'name', 'uuid', 'received_uuid', 'parent_uuid',
+    'path'}``; a uuid the command was not asked for (``-u``, ``-R``, ``-q``) or that is
+    not set (``-``, or all zeros) is an empty string. Parsed token-wise (locating the
+    ``uuid`` / ``received_uuid`` / ``parent_uuid`` / ``path`` markers) rather than by
+    fixed column position, so it tolerates btrfs-progs version differences in column
+    ordering and spacing. ``name`` is the final path component (the on-disk snapshot
+    name). Unparseable lines are skipped.
     """
     entries = []
     for line in output.splitlines():
         tokens = line.split()
         if not tokens:
             continue
-        uuid = received_uuid = path = ""
+        uuid = received_uuid = parent_uuid = path = ""
         i = 0
         while i < len(tokens):
             tok = tokens[i]
@@ -362,6 +373,10 @@ def parse_subvolume_list(output: str) -> list[dict[str, str]]:
                 continue
             if tok == "received_uuid" and i + 1 < len(tokens):
                 received_uuid = tokens[i + 1]
+                i += 2
+                continue
+            if tok == "parent_uuid" and i + 1 < len(tokens):
+                parent_uuid = tokens[i + 1]
                 i += 2
                 continue
             if tok == "path" and i + 1 < len(tokens):
@@ -376,8 +391,9 @@ def parse_subvolume_list(output: str) -> list[dict[str, str]]:
         entries.append(
             {
                 "name": path.rsplit("/", 1)[-1],
-                "uuid": "" if uuid == "-" else uuid,
-                "received_uuid": "" if received_uuid == "-" else received_uuid,
+                "uuid": _listed_uuid(uuid),
+                "received_uuid": _listed_uuid(received_uuid),
+                "parent_uuid": _listed_uuid(parent_uuid),
                 "path": path,
             }
         )

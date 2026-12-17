@@ -1613,6 +1613,7 @@ def sync_snapshots(
         no_incremental=no_incremental,
         keep_num_backups=keep_num_backups,
         only=only,
+        lineage=source_endpoint.subvolume_parents,
     )
 
     if not plan:
@@ -3710,7 +3711,12 @@ def _sync_snapper_snapshots_locked(
                 for w in wrappers
                 if id(snapper_by_wrapper_name[w.get_name()]) in chosen_ids
             ]
-    plan = plan_transfer_sequence(wrappers, dest_view, only=only)
+    plan = plan_transfer_sequence(
+        wrappers,
+        dest_view,
+        only=only,
+        lineage=lambda path: wrappers[0].endpoint.subvolume_parents(path),
+    )
 
     if not plan:
         logger.info("All snapper snapshots already backed up")

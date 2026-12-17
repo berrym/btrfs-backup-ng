@@ -2737,6 +2737,13 @@ Restore transfer:
 
 The commands automatically detect available parents and use the most efficient transfer method.
 
+A backup's parent is normally the newest older snapshot the target holds. After a subvolume has
+been restored or rolled back, the newest may share nothing with it, so a snapshot from its own
+history is preferred: the snapshot it was made from, else the newest one taken of the same
+subvolume, and so on back through what that subvolume was created from. The run says so when it does. Only snapshots the target already
+holds, or receives earlier in the same run, are ever used; when none of them is related, or the
+history cannot be read, the newest is used.
+
 ### Example: Complete Snapper Backup Setup
 
 ```bash

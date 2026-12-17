@@ -80,8 +80,10 @@ destination already has; that earlier snapshot is the parent.
 
 **Technical.** `btrfs send -p PARENT SNAPSHOT`. The parent is chosen by the
 planner and must be held by the destination by correspondence, never by name
-alone. While the send runs the parent is pinned on the source under the
-destination's id, as a parent pin.
+alone. Of the snapshots that qualify, a backup prefers the one that shares the
+closest history with the snapshot being sent, by the `parent_uuid` btrfs
+records, and otherwise takes the newest. While the send runs the parent is
+pinned on the source under the destination's id, as a parent pin.
 
 **Code.** `btrfs_backup_ng.core.planning:plan_transfer_sequence`.
 

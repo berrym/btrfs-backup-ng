@@ -329,7 +329,12 @@ def _handle_backup(args: argparse.Namespace) -> int:
                 by_name[target_wrapper.get_name()] = snapshot
 
             dest_view = _snapper_dest_view(destination_endpoint)
-            plan = plan_transfer_sequence(wrappers, dest_view, only=target_wrapper)
+            plan = plan_transfer_sequence(
+                wrappers,
+                dest_view,
+                only=target_wrapper,
+                lineage=target_wrapper.endpoint.subvolume_parents,
+            )
             if not plan:
                 logger.info(
                     "Snapshot %d already backed up at destination", snapshot.number

@@ -208,6 +208,9 @@ class TestTheWiring:
             def list_snapshots(self, flush_cache=False):
                 return snaps
 
+            def subvolume_parents(self, path):
+                return {}
+
         class Dest:
             def get_id(self):
                 return "dest"
@@ -228,6 +231,9 @@ class TestTheWiring:
         class Source:
             def list_snapshots(self, flush_cache=False):
                 return []
+
+            def subvolume_parents(self, path):
+                return {}
 
         class Dest:
             def get_id(self):
