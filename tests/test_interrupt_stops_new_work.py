@@ -990,6 +990,8 @@ class Source:
         return SNAPS[-1]
     def list_snapshots(self, flush_cache=False):
         return list(SNAPS)
+    def subvolume_parents(self, path):
+        return {}
     def set_lock(self, *a, **k):
         pass
     def get_id(self):

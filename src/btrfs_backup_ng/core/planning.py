@@ -16,6 +16,7 @@ dilute the planner back into name matching. The executor
 """
 
 import logging
+from collections.abc import Callable, Mapping
 from typing import Any, Optional
 
 from .. import __util__
@@ -164,6 +165,70 @@ def require_parents_present(selection, present, source_endpoint, *, skip_present
         )
 
 
+def _related_parent(
+    snap: Any,
+    valid: list,
+    order_by_uuid: Mapping[str, Any],
+    parents: Mapping[str, str],
+) -> Optional[tuple[Any, str]]:
+    """The member of ``valid`` that shares the closest history with ``snap``,
+    and how it is related, or None when the recorded links reach none of them.
+
+    ``valid`` holds the snapshots that can be the parent, newest first, every
+    one of them older than ``snap``. This only chooses between them, so a link
+    that is missing or wrong costs transferred bytes and never produces a
+    stream that cannot be received.
+
+    ``parents`` maps a subvolume's uuid to the uuid of the subvolume it was
+    snapshotted from, and ``order_by_uuid`` places every source snapshot, at
+    the destination or not, in the planner's order. Starting at ``snap``:
+
+    1. the ORIGIN, the very subvolume this one was snapshotted from;
+    2. else the newest other snapshot of that subvolume, older than this one;
+    3. else the same two questions asked of that subvolume, and so on back.
+
+    A snapshot of a live subvolume has an origin no target holds, so the
+    ordinary backup is settled by step 2. The first one after a restore climbs
+    to the restored subvolume, whose origin is the old snapshot. Step 1 goes
+    first for a source made of received copies: there the origin is the
+    read-only copy a stream was applied onto, the nearest there is, while
+    another copy applied onto it carries changes of its own. Each uuid is visited once, so the walk ends on any
+    input: at an unset parent, at a subvolume that has been deleted, or at a
+    link back to somewhere it has been.
+    """
+    by_uuid: dict = {}
+    by_source: dict = {}
+    for candidate in valid:
+        uuid = getattr(candidate, "uuid", "")
+        if not uuid:
+            continue
+        by_uuid[uuid] = candidate
+        by_source.setdefault(parents.get(uuid, ""), []).append(candidate)
+
+    node = getattr(snap, "uuid", "")
+    before = order_by_uuid.get(node)
+    relation = "taken from the same subvolume"
+    visited: set = set()
+    while node and node not in visited:
+        source = parents.get(node, "")
+        if not source:
+            return None
+        if source in by_uuid:
+            return by_uuid[source], "the closest snapshot in its own history"
+        for candidate in by_source.get(source, ()):
+            if before is None or order_by_uuid[candidate.uuid] < before:
+                return candidate, relation
+        relation = "the closest snapshot in its own history"
+        visited.add(node)
+        node = source
+        # A snapshot of this source moves the bound back, so what was taken
+        # after the histories parted is not mistaken for shared. Anything else,
+        # a live subvolume or a snapshot kept elsewhere, has no known place in
+        # the order and leaves the bound as it is.
+        before = order_by_uuid.get(node, before)
+    return None
+
+
 def plan_transfer_sequence(
     source_snapshots: list,
     destination_endpoint: Any,
@@ -174,6 +239,7 @@ def plan_transfer_sequence(
     source_endpoint: Any = None,
     expand_selection: bool = True,
     skip_present: bool = True,
+    lineage: Optional[Callable[[str], Mapping[str, str]]] = None,
 ) -> list[tuple[Any, Any]]:
     """Build the ordered transfer plan ``[(snapshot, parent_or_None)]``.
 
@@ -204,9 +270,19 @@ def plan_transfer_sequence(
             restore in a fresh numbered slot, as snapper keeps every
             snapshot, and what is present still serves as the incremental
             parent. The default skips what is present.
+        lineage: The source's ``subvolume_parents``, for a source whose
+            snapshots are taken from a live subvolume: given a path, the
+            ``{uuid: parent_uuid}`` of every subvolume on its filesystem. With
+            it, a parent that shares its history with the snapshot is preferred
+            (``_related_parent``) to one that is merely newer, which after a
+            restore may share nothing with it. Asked at most once, and only
+            when there is more than one parent to choose between. A restore
+            passes none: on a backup, ``parent_uuid`` names the copy a stream
+            was received onto, not the subvolume a snapshot was taken from.
 
     A snapshot whose correspondent is already present on the destination is skipped. For
-    each snapshot to transfer, the parent is the newest source snapshot ordered BEFORE it --
+    each snapshot to transfer, the parent is, unless ``lineage`` prefers another that
+    qualifies, the newest source snapshot ordered BEFORE it --
     by creation time, then source-enumeration position to break same-second ties (see
     ``_order_key``) -- that is (or, within this run, will be) present on the destination by
     correspondence (uuid for btrfs, name and source for raw), so ``btrfs receive`` can resolve the
@@ -303,22 +379,40 @@ def plan_transfer_sequence(
     # later one sends against it.
     projected_present = set(present)
 
+    order_by_uuid = {s.uuid: _order_key(s) for s in dated if getattr(s, "uuid", "")}
+    parents: Optional[Mapping[str, str]] = None
     plan = list(undated_full)
     for snap in to_transfer:
         parent = None
         if not no_incremental:
-            older_newest_first = sorted(
-                (o for o in dated if _order_key(o) < _order_key(snap)),
+            # A valid incremental parent must have a verified correspondent on the
+            # destination (uuid for btrfs, name and source for raw) -- never a bare name match --
+            # counting in-run transfers already planned before this one.
+            valid = sorted(
+                (
+                    o
+                    for o in dated
+                    if o.get_name() in projected_present
+                    and _order_key(o) < _order_key(snap)
+                ),
                 key=_order_key,
                 reverse=True,
             )
-            for candidate in older_newest_first:
-                # A valid incremental parent must have a verified correspondent on the
-                # destination (uuid for btrfs, name and source for raw) -- never a bare name match --
-                # counting in-run transfers already planned before this one.
-                if candidate.get_name() in projected_present:
-                    parent = candidate
-                    break
+            if valid:
+                parent = valid[0]
+            if lineage is not None and len(valid) > 1:
+                if parents is None:
+                    parents = lineage(str(snap.get_path()))
+                related = _related_parent(snap, valid, order_by_uuid, parents)
+                if related is not None and related[0] is not parent:
+                    parent, relation = related
+                    logger.info(
+                        "Sending %s against %s, %s, rather than against the newer %s.",
+                        snap.get_name(),
+                        parent.get_name(),
+                        relation,
+                        valid[0].get_name(),
+                    )
         plan.append((snap, parent))
         # This snapshot will correspond on the destination once transferred, so later
         # snapshots in this run may use it as an incremental parent.

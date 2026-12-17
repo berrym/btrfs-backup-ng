@@ -84,7 +84,7 @@ from btrfs_backup_ng.core.transfer import (  # noqa: E402
 )
 from btrfs_backup_ng.sshutil.master import SSHMasterManager  # noqa: E402
 
-from .common import DeletionResult, Endpoint  # noqa: E402
+from .common import _LIST_PARENTS, DeletionResult, Endpoint  # noqa: E402
 
 __all__ = ["SSHEndpoint"]
 
@@ -3259,6 +3259,29 @@ print(json.dumps(result))
         if isinstance(out, bytes):
             out = out.decode("utf-8", errors="replace")
         return __util__.parse_subvolume_show(out)
+
+    def subvolume_parents(self, path: str) -> Dict[str, str]:
+        """The base answer, read ON THE REMOTE under this endpoint's elevation.
+
+        The base implementation lists a local filesystem, which for a remote
+        path is the wrong one.
+        """
+        try:
+            result = self._exec_remote_command(
+                [*_LIST_PARENTS, str(path)],
+                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        except Exception as e:  # noqa: BLE001 - best-effort, never fatal
+            logger.debug("Could not list the subvolumes at %s: %s", path, e)
+            return {}
+        return self._parents_from_listing(
+            path,
+            result.returncode,
+            (result.stdout or b"").decode("utf-8", errors="replace"),
+            (result.stderr or b"").decode("utf-8", errors="replace"),
+        )
 
     def measure_transfer_size(
         self, snapshot: Any, parent: Any = None

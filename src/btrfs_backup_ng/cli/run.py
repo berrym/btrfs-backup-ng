@@ -1175,8 +1175,8 @@ def _catch_up_selector(
     same retention decision the prune makes (``plan_retention_of``, with the
     prefix and timestamp format it uses) is asked first, of the target's
     snapshots plus the ones it is missing, and only the missing ones it keeps
-    are sent; each is then sent against the newest earlier snapshot the target
-    holds. For a btrfs target that leaves exactly what the prune would have
+    are sent; each is then sent against an earlier snapshot the target holds.
+    For a btrfs target that leaves exactly what the prune would have
     left. For a raw target it can leave fewer: a stored increment's parent is
     protected by the prune, and a parent that was never sent needs no
     protection.
@@ -1283,8 +1283,8 @@ def _snapper_catch_up_selector(
     time bucket only for the prune to delete them. So the same decision the
     prune makes (``plan_snapper_retention_of``) is asked first, of the
     destination's backups plus the snapshots it is missing, and only the
-    missing ones it keeps are sent; the planner then chains each against the
-    newest earlier snapshot the destination holds or receives in this run.
+    missing ones it keeps are sent; the planner then chains each against an
+    earlier snapshot the destination holds or receives in this run.
     The destination ends up holding exactly what it would have held had
     everything been sent and pruned.
 

@@ -29,6 +29,10 @@ from btrfs_backup_ng.endpoint.raw_metadata import StructureVerdict
 #: so every allocated name derives its timestamp on the next listing.
 _MAX_COLLISION_ORDINAL = 999
 
+#: Lists every subvolume of a filesystem with its uuid and its parent's.
+#: Without ``-o`` the listing is not confined to what lies below the path.
+_LIST_PARENTS = ("btrfs", "subvolume", "list", "-u", "-q")
+
 
 def _secure_lock_dir(base: Path, euid: int) -> Optional[Path]:
     """Return a euid-owned 0700 ``btrfs-backup-ng-<euid>`` subdir of ``base`` for lock files,
@@ -952,6 +956,57 @@ class Endpoint:
             )
             return None
         return __util__.parse_subvolume_show(result.stdout)
+
+    def subvolume_parents(self, path: str) -> Dict[str, str]:
+        """``{uuid: parent_uuid}`` for every subvolume of the filesystem that
+        holds ``path``; empty when it could not be read.
+
+        ``parent_uuid`` names the subvolume another was snapshotted from, so
+        this is how the transfer planner tells which snapshots share their
+        history (``core.planning``). The whole filesystem is listed, not the
+        snapshot directory, because the links run through the live subvolumes,
+        which are not snapshots. A subvolume that was never a snapshot maps to
+        "".
+
+        Escalated as ``subvolume_identity`` is, and best-effort in the same
+        way: every failure is an empty answer, which costs the planner a
+        preference between parents that are all valid, never the backup.
+        """
+        sudo_prefix = ["sudo", "-n"] if os.geteuid() != 0 else []
+        try:
+            result = subprocess.run(
+                [*sudo_prefix, *_LIST_PARENTS, str(path)],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=60,
+                check=False,
+            )
+        except Exception as e:  # noqa: BLE001 - best-effort, never fatal
+            logger.debug("Could not list the subvolumes at %s: %s", path, e)
+            return {}
+        return self._parents_from_listing(
+            path, result.returncode, result.stdout, result.stderr
+        )
+
+    @staticmethod
+    def _parents_from_listing(
+        path: str, returncode: int, stdout: str, stderr: str
+    ) -> Dict[str, str]:
+        """The answer of :meth:`subvolume_parents` from what btrfs printed."""
+        if returncode != 0:
+            logger.debug(
+                "subvolume list failed for %s (rc %d): %s",
+                path,
+                returncode,
+                (stderr or "").strip(),
+            )
+            return {}
+        return {
+            entry["uuid"]: entry["parent_uuid"]
+            for entry in __util__.parse_subvolume_list(stdout)
+            if entry["uuid"]
+        }
 
     def _load_locks_into(self, snapshots: List[Any]) -> None:
         """Populate each snapshot's in-memory lock sets from the persisted lock file.
