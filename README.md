@@ -273,6 +273,7 @@ btrfs-backup-ng install --user --timer=daily
 | `restore` | Restore snapshots from a local, SSH, or raw backup location |
 | `verify` | Verify backup integrity (metadata, stream, or full test) |
 | `estimate` | Estimate backup transfer sizes (use `--check-space` for space verification) |
+| `migrate-history` | Move a volume's snapshots to a subvolume outside the volume |
 | `raw` | Manage raw backups: `list`, `verify`, `backfill-metadata`, `encrypt` |
 | `snapper` | Back up, list, and show status of Snapper-managed snapshots |
 | `doctor` | Diagnose backup system health and fix common issues |
@@ -319,6 +320,7 @@ btrfs-backup-ng status --transactions
 ```toml
 [global]
 snapshot_dir = ".snapshots"           # Relative to volume or absolute
+# snapshot_dir_subvolume = "UUID"      # The subvolume an absolute snapshot_dir must be
 timestamp_format = "%Y%m%d-%H%M%S"    # Snapshot timestamp format
 incremental = true                     # Use incremental transfers
 log_file = "/var/log/btrfs-backup-ng.log"           # Optional rotating log file
@@ -605,6 +607,7 @@ path = "/home"                    # Path to BTRFS subvolume
 # name, so the config is refused at load and names the remedy.
 snapshot_prefix = "home-"
 snapshot_dir = ".snapshots"       # Override global snapshot_dir
+# snapshot_dir_subvolume = "UUID" # The subvolume an absolute snapshot_dir must be
 enabled = true                    # Enable/disable this volume
 
 # Volume-specific retention (overrides global)
@@ -612,6 +615,48 @@ enabled = true                    # Enable/disable this volume
 daily = 14
 weekly = 8
 ```
+
+### Keeping Snapshots Outside the Volume
+
+With the default `snapshot_dir = ".snapshots"` the snapshots of `/home` are inside `/home`. They go wherever it goes: replace the live subvolume with a restored one, and its history leaves with the old one. An absolute `snapshot_dir` on a subvolume of its own keeps them apart:
+
+```toml
+[[volumes]]
+path = "/home"
+snapshot_dir = "/snapshots"       # snapshots go to /snapshots/home
+snapshot_dir_subvolume = "8ed242d9-c759-8e43-8ff2-166731697e63"
+```
+
+`snapshot_dir_subvolume` is the `UUID:` line of `btrfs subvolume show /snapshots`. Set it whenever that subvolume is mounted separately. A mount point is there whether or not anything is mounted on it, and snapshots written to the bare directory succeed, in the wrong subvolume, while every earlier one appears to be gone. With the UUID set, every command that uses the directory refuses anything else it finds there, and says which UUID it found. Without it, and for a `snapshot_dir` relative to the volume, a directory on a mount point that `/etc/fstab` lists and that is not mounted is refused. `config validate` and `doctor` report both. A volume that sets its own `snapshot_dir` does not inherit the global UUID.
+
+A refused volume makes the command exit non-zero and say why; `run`, `snapshot` and `transfer` say it in a `--dry-run` too, which still exits 0. `run`, `snapshot` and `transfer` skip that volume and go on with the others; `list` and `status` still show its targets, and `prune` still prunes them.
+
+#### Moving existing snapshots
+
+`migrate-history` copies a volume's snapshots out of it. The copies share their data with the originals and keep the identity backups are matched by, so the next backup is incremental:
+
+```bash
+# A subvolume beside the volume, on the same filesystem
+sudo btrfs subvolume create /snapshots
+
+# See what would be copied, then copy
+sudo btrfs-backup-ng migrate-history /home --to /snapshots --dry-run
+sudo btrfs-backup-ng migrate-history /home --to /snapshots --update-config
+
+# After a successful backup with the new place
+sudo btrfs-backup-ng run
+sudo btrfs-backup-ng migrate-history /home --remove-originals
+```
+
+Without `--update-config` the two lines to change are printed and the file is left alone. If a backup runs before the change, run the command again: it copies only what is missing.
+
+Every copy is checked before it appears in the new place: read-only, the `received_uuid` that backups of the original are known by, and no difference btrfs can find in files, extents, owners, modes, times, xattrs or ACLs. File data is not read again, since both name the same blocks. One thing is left out on purpose: the empty directories a snapshot has where nested subvolumes were. Backups do not have them either, and a copy that did would break restores onto the same filesystem.
+
+`--remove-originals` checks each pair again, and deletes nothing unless every original has such a copy. If retention has deleted a copy in the meantime, it says so and prints the command that deletes the original.
+
+It needs root, refuses snapper volumes and `/`, refuses a `DIR` that would put the snapshots inside the volume by any path, and refuses symbolic links among the snapshots and at the directories that hold them. `--remove-originals` needs Linux 5.7 or later. `DIR/.btrfs-backup-ng.migrate` is its own directory, open to root only. Copies are made in there, and it records which originals were copied, which is what `--remove-originals` goes by. Keep it until the originals are gone. What an interrupted run leaves in it, the next run removes.
+
+A snapshot that a copy could not stand for stops the migration before anything is copied, and is named: one that is writable, that had a subvolume put into it later, or whose nested subvolume was in an immutable directory. Rename or delete it to go on without it.
 
 ### Target Configuration
 

@@ -7,6 +7,7 @@ import os
 import posixpath
 import pwd
 import tomllib
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
@@ -403,6 +404,39 @@ def _parse_snapper_source(data: dict[str, Any]) -> SnapperSourceConfig:
     )
 
 
+def _parse_snapshot_dir_subvolume(
+    data: dict[str, Any], snapshot_dir: Any, where: str
+) -> str | None:
+    """The ``snapshot_dir_subvolume`` of one table: a subvolume's uuid.
+
+    Refused at load when it cannot do its job, since a check that is written
+    down and not applied is worse than none: anything but a uuid (``true``
+    would only ask that SOME subvolume be there), and a relative snapshot_dir,
+    which names a different directory for every volume.
+    """
+    value = data.get("snapshot_dir_subvolume")
+    if value is None:
+        return None
+    try:
+        parsed = str(uuid.UUID(value)) if isinstance(value, str) else None
+    except ValueError:
+        parsed = None
+    if parsed is None:
+        raise ConfigError(
+            f"Invalid {where} snapshot_dir_subvolume: {value!r}. It must be the "
+            'UUID of the subvolume at snapshot_dir, the "UUID:" line of '
+            "`btrfs subvolume show <snapshot_dir>`."
+        )
+    if not os.path.isabs(str(snapshot_dir)):
+        raise ConfigError(
+            f"{where} snapshot_dir_subvolume is set, but snapshot_dir is "
+            f"{snapshot_dir!r}, a path relative to the volume. The setting says "
+            "which subvolume an absolute snapshot_dir must be; give an absolute "
+            "snapshot_dir or remove it."
+        )
+    return parsed
+
+
 def _parse_volume(data: dict[str, Any], global_config: GlobalConfig) -> VolumeConfig:
     """Parse volume configuration from dict."""
     if "path" not in data:
@@ -430,13 +464,23 @@ def _parse_volume(data: dict[str, Any], global_config: GlobalConfig) -> VolumeCo
         # Auto-create snapper config with defaults if source is snapper
         snapper = SnapperSourceConfig()
 
+    snapshot_dir = data.get("snapshot_dir", global_config.snapshot_dir)
+    # The global uuid belongs to the global directory: a volume that names a
+    # directory of its own says for itself which subvolume that is.
+    snapshot_dir_subvolume = _parse_snapshot_dir_subvolume(
+        data, snapshot_dir, f"volume '{data['path']}'"
+    )
+    if "snapshot_dir" not in data and "snapshot_dir_subvolume" not in data:
+        snapshot_dir_subvolume = global_config.snapshot_dir_subvolume
+
     return VolumeConfig(
         path=data["path"],
         # Absent -> None so the schema auto-derives from the path; an explicit
         # value (including "") is passed through and honored. None is the
         # documented sentinel here, hence the arg-type ignore.
         snapshot_prefix=data.get("snapshot_prefix"),  # type: ignore[arg-type]
-        snapshot_dir=data.get("snapshot_dir", global_config.snapshot_dir),
+        snapshot_dir=snapshot_dir,
+        snapshot_dir_subvolume=snapshot_dir_subvolume,
         targets=targets,
         retention=retention,
         source_retention=source_retention,
@@ -509,6 +553,9 @@ def _parse_global(data: dict[str, Any]) -> GlobalConfig:
 
     return GlobalConfig(
         snapshot_dir=data.get("snapshot_dir", ".snapshots"),
+        snapshot_dir_subvolume=_parse_snapshot_dir_subvolume(
+            data, data.get("snapshot_dir", ".snapshots"), "[global]"
+        ),
         timestamp_format=data.get("timestamp_format", "%Y%m%d-%H%M%S"),
         incremental=data.get("incremental", True),
         log_file=data.get("log_file"),
@@ -534,6 +581,7 @@ def _parse_global(data: dict[str, Any]) -> GlobalConfig:
 _KNOWN_TOPLEVEL_KEYS = {"global", "volumes"}
 _KNOWN_GLOBAL_KEYS = {
     "snapshot_dir",
+    "snapshot_dir_subvolume",
     "timestamp_format",
     "incremental",
     "log_file",
@@ -589,6 +637,7 @@ _KNOWN_VOLUME_KEYS = {
     "snapper",
     "snapshot_prefix",
     "snapshot_dir",
+    "snapshot_dir_subvolume",
     "enabled",
 }
 _KNOWN_TARGET_KEYS = {
@@ -1097,6 +1146,10 @@ def generate_example_config() -> str:
 
 [global]
 snapshot_dir = ".snapshots"
+# Recommended: a btrfs subvolume outside the volumes, so that a volume can be
+# replaced without its snapshots. The UUID is in `btrfs subvolume show /snapshots`.
+# snapshot_dir = "/snapshots"
+# snapshot_dir_subvolume = "01234567-89ab-cdef-0123-456789abcdef"
 timestamp_format = "%Y%m%d-%H%M%S"
 incremental = true
 # log_file = "/var/log/btrfs-backup-ng.log"

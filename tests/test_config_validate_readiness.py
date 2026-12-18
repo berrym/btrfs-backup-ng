@@ -50,6 +50,7 @@ def _native_volume(path):
             "is_snapper_source": lambda self: False,
             "snapper": None,
             "snapshot_dir": ".snapshots",
+            "snapshot_dir_subvolume": None,
         },
     )()
 

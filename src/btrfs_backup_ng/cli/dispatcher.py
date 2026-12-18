@@ -34,6 +34,7 @@ SUBCOMMANDS = frozenset(
         "restore",
         "verify",
         "estimate",
+        "migrate-history",
         "completions",
         "manpages",
         "doctor",
@@ -1258,6 +1259,61 @@ Examples:
         help="Output in JSON format",
     )
 
+    # migrate-history command
+    migrate_parser = subparsers.add_parser(
+        "migrate-history",
+        help="Move a volume's snapshots out of the volume",
+        description="Copy a volume's snapshots to a subvolume outside it, and "
+        "remove the originals once the copies are in use",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Copying never deletes a snapshot. Removing the originals is a separate command,
+after the configuration names the new place.
+
+Examples:
+  # See what would be copied
+  btrfs-backup-ng migrate-history /home --to /snapshots --dry-run
+
+  # Copy, and print the two configuration lines to change
+  btrfs-backup-ng migrate-history /home --to /snapshots
+
+  # Copy, and write those lines into the configuration file
+  btrfs-backup-ng migrate-history /home --to /snapshots --update-config
+
+  # Delete the originals, each checked against its copy first
+  btrfs-backup-ng migrate-history /home --remove-originals
+""",
+    )
+    migrate_parser.add_argument(
+        "volume",
+        metavar="VOLUME",
+        help="Path of the volume as the configuration names it (e.g., /home)",
+    )
+    migrate_what = migrate_parser.add_mutually_exclusive_group(required=True)
+    migrate_what.add_argument(
+        "--to",
+        metavar="DIR",
+        help="Copy the snapshots to DIR, a btrfs subvolume outside the volume on "
+        "the same filesystem; they go to DIR/<volume name>",
+    )
+    migrate_what.add_argument(
+        "--remove-originals",
+        action="store_true",
+        help="Delete the originals; refused unless the configuration names the "
+        "new place and every original has a verified copy there",
+    )
+    migrate_parser.add_argument(
+        "--update-config",
+        action="store_true",
+        help="With --to: write snapshot_dir and snapshot_dir_subvolume into the "
+        "configuration file instead of printing them",
+    )
+    migrate_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show what would be done without making changes",
+    )
+
     # doctor command
     doctor_parser = subparsers.add_parser(
         "doctor",
@@ -1785,6 +1841,7 @@ def run_subcommand(args: argparse.Namespace) -> int:
         "restore": cmd_restore,
         "verify": cmd_verify,
         "estimate": cmd_estimate,
+        "migrate-history": cmd_migrate_history,
         "completions": cmd_completions,
         "manpages": cmd_manpages,
         "doctor": cmd_doctor,
@@ -1916,6 +1973,13 @@ def cmd_estimate(args: argparse.Namespace) -> int:
     from .estimate import execute_estimate
 
     return execute_estimate(args)
+
+
+def cmd_migrate_history(args: argparse.Namespace) -> int:
+    """Execute migrate-history command."""
+    from .migrate_history import execute_migrate_history
+
+    return execute_migrate_history(args)
 
 
 def cmd_completions(args: argparse.Namespace) -> int:

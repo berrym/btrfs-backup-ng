@@ -266,6 +266,16 @@ parallel_volumes = 2
 parallel_targets = 2
 .fi
 .RE
+.PP
+\fBsnapshot_dir\fR is relative to the volume, or absolute, in which case each
+volume's snapshots go to a directory of its name below it.
+.PP
+\fBsnapshot_dir_subvolume\fR is the UUID of the btrfs subvolume an absolute
+\fBsnapshot_dir\fR must be, as \fBbtrfs subvolume show\fR prints it. Anything
+else found there is refused, above all the bare mount point of a subvolume that
+is not mounted. It may be set in [global] and per volume; a volume that sets its
+own \fBsnapshot_dir\fR does not inherit it. Without it, a \fBsnapshot_dir\fR on
+a mount point that /etc/fstab lists and that is not mounted is refused.
 .SS [global.retention]
 Default retention policy.
 .PP

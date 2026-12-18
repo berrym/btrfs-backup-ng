@@ -9,7 +9,6 @@ from typing import Any
 from .. import endpoint
 from ..__logger__ import create_logger
 from ..config import ConfigError, find_config_file, load_config
-from btrfs_backup_ng import __util__
 
 from .common import (
     apply_config_verbosity,
@@ -98,13 +97,13 @@ def execute_list(args: argparse.Namespace) -> int:
             # this command reads exactly the directory run/snapshot write. A
             # missing absolute base is refused there with the mount diagnosis
             # instead of the generic warning below.
-            try:
-                full_snapshot_dir = resolve_snapshot_dir(
-                    volume.snapshot_dir, source_path
-                )
-            except __util__.AbortError as e:
-                logger.warning("  %s", e)
-                continue
+            # A refusal is recorded below like any other source that cannot be
+            # listed; the targets are listed all the same.
+            full_snapshot_dir = resolve_snapshot_dir(
+                volume.snapshot_dir,
+                source_path,
+                subvolume=volume.snapshot_dir_subvolume,
+            )
 
             if full_snapshot_dir.exists():
                 source_kwargs = dict(endpoint_kwargs)

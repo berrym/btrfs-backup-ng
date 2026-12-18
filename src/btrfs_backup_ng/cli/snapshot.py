@@ -83,6 +83,12 @@ def execute_snapshot(args: argparse.Namespace) -> int:
         for volume in volumes:
             prefix = volume.snapshot_prefix
             print(f"  {volume.path} (prefix: {prefix})")
+            for problem in __util__.snapshot_dir_problems(
+                volume.snapshot_dir,
+                Path(volume.path).resolve(),
+                volume.snapshot_dir_subvolume,
+            ):
+                print(f"    WOULD BE REFUSED -- {problem}")
         return 0
 
     logger.info(__util__.log_heading(f"Creating snapshots at {time.ctime()}"))
@@ -109,7 +115,11 @@ def execute_snapshot(args: argparse.Namespace) -> int:
 
             # The source and an absolute snapshot_dir must already exist; only
             # what lies below them is created. See create_snapshot_dir.
-            full_snapshot_dir = create_snapshot_dir(volume.snapshot_dir, source_path)
+            full_snapshot_dir = create_snapshot_dir(
+                volume.snapshot_dir,
+                source_path,
+                subvolume=volume.snapshot_dir_subvolume,
+            )
 
             source_kwargs = dict(endpoint_kwargs)
             source_kwargs["path"] = full_snapshot_dir

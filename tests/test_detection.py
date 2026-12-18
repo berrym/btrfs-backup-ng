@@ -1857,6 +1857,18 @@ snapshot_dir = ".snapshots"
 class TestDetectionWizard:
     """Tests for _run_detection_wizard function."""
 
+    @pytest.fixture(autouse=True)
+    def _snapshot_dir_question(self, monkeypatch):
+        """Asked of a new setup; these answer the other questions in turn."""
+        from btrfs_backup_ng.cli import config_cmd
+
+        self.snapshot_dir_asked = []
+        monkeypatch.setattr(
+            config_cmd,
+            "_prompt_snapshot_dir",
+            lambda data, volumes: self.snapshot_dir_asked.append(volumes),
+        )
+
     def _create_mock_result(self):
         """Create a mock detection result for testing."""
         home_subvol = DetectedSubvolume(
