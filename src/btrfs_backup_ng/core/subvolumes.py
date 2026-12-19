@@ -25,7 +25,7 @@ from .. import __util__
 
 _READ_ONLY = 1 << 1
 _ARGS_SIZE = 4096
-_PLACEHOLDER_INODE = 2
+_PLACEHOLDER_INODE = __util__.SUBVOLUME_PLACEHOLDER_INODE
 _SPEC_BY_ID = 1 << 4
 _NO_FILE_DATA = 1 << 0
 #: FS_APPEND_FL and FS_IMMUTABLE_FL: nothing in such a directory can be removed.

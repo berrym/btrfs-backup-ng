@@ -827,12 +827,18 @@ class Endpoint:
             return list(self.__cached_snapshots)
 
         snapshots = []
+        placeholders = []
         for item in self._listdir(snapshot_dir):
             item_path = Path(item)
             # Only consider items that are direct children of snapshot_dir and match the prefix
             if item_path.parent.resolve() == snapshot_dir and item_path.name.startswith(
                 snap_prefix
             ):
+                if not self._is_remote and __util__.is_placeholder(item_path):
+                    # The volume was replaced by a snapshot of itself, and the
+                    # snapshots it held are not in that: this is where one was.
+                    placeholders.append(item_path.name)
+                    continue
                 date_part = item_path.name[len(snap_prefix) :]
                 logger.debug("Parsing date from: %r", date_part)
                 time_obj, parsed_as_written = __util__.derive_snapshot_time(
@@ -857,6 +863,15 @@ class Endpoint:
                 )
                 snapshot.newly_visible = not parsed_as_written
                 snapshots.append(snapshot)
+        if placeholders:
+            logger.info(
+                "Left out of the snapshots in %s, being empty directories: %s. A "
+                "snapshot has one where each subvolume nested in its source was, "
+                "and the volume was replaced by a snapshot of itself. `rmdir` "
+                "removes them.",
+                snapshot_dir,
+                ", ".join(sorted(placeholders)),
+            )
         # Load persisted retention locks back onto the snapshots. set_lock writes them
         # to the lock file, but nothing read them back, so a snapshot kept locked after a
         # failed transfer looked unlocked on the next run and retention could prune a
