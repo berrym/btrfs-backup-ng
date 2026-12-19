@@ -99,6 +99,11 @@ REGISTRY: dict[str, tuple[str, ...]] = {
     # In the --to subvolume, through a descriptor on it once it is verified: the
     # root-only directory, and in that the volume's own directory, renamed into
     # place complete, and the one a copy is received in.
+    # One component in the snapshot directory, which the configuration names
+    # together with the UUID of the subvolume it is and which is refused when
+    # it is another: made through a descriptor on it, root's alone, and never
+    # through a link. It keeps the volume an in-place restore replaced.
+    "core/inplace.py::InPlace._workspace": (BELOW,),
     "core/migrate.py::_Workspace.create": (BELOW,),
     "core/migrate.py::HistoryMigration.prepare": (BELOW,),
     "core/migrate.py::HistoryMigration._received": (BELOW,),

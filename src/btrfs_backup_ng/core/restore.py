@@ -251,6 +251,14 @@ def _select_targets(
     return [target]
 
 
+def _stores_streams(endpoint: Any) -> bool:
+    """Whether the backup is raw: streams in files, each incremental one
+    usable only on top of the stream it was made against."""
+    from ..endpoint.raw import RawEndpoint
+
+    return isinstance(endpoint, RawEndpoint)
+
+
 def _plan_line(index: int, total: int, snapshot: Any, parent: Any) -> str:
     """One line of the plan, printed identically by the preview and the run:
     the two are the same object, so the words cannot differ either."""
@@ -268,6 +276,9 @@ def restore_snapshots(
     options: dict | None = None,
     dry_run: bool = False,
     on_progress: Callable[[int, int, str], None] | None = None,
+    only_selected: bool = False,
+    before_transfer: Callable[[list[tuple[Any, Any]]], None] | None = None,
+    selected: list | None = None,
 ) -> dict:
     """Restore snapshots from a backup location: select, plan, execute.
 
@@ -292,6 +303,14 @@ def restore_snapshots(
         dry_run: Print the plan the run would execute, and refuse what the
             run would refuse, without transferring
         on_progress: Callback for progress updates (current, total, name)
+        only_selected: Bring the selection and nothing a btrfs backup's order
+            alone puts before it: sent in full, or against a copy the
+            destination already has. A raw backup's stream still needs the
+            streams it was made against, and those are brought.
+        before_transfer: Called with the plan before anything is transferred,
+            in a dry run too; raises ``RestoreError`` to refuse it.
+        selected: A list the snapshots selected are added to, as the backup
+            lists them.
 
     Returns:
         Dict with restore statistics:
@@ -386,6 +405,8 @@ def restore_snapshots(
     local_endpoint.list_snapshots(flush_cache=True)
 
     targets = _select_targets(backup_snapshots, snapshot_name, before_time, restore_all)
+    if selected is not None:
+        selected.extend(targets)
 
     layout = PlainLayout(local_endpoint, session_id)
 
@@ -400,7 +421,11 @@ def restore_snapshots(
             layout.destination_view,
             no_incremental=no_incremental,
             only=targets,
-            source_endpoint=backup_endpoint,
+            source_endpoint=(
+                None
+                if only_selected and not _stores_streams(backup_endpoint)
+                else backup_endpoint
+            ),
         )
     except PlanningError as e:
         raise RestoreError(str(e)) from e
@@ -446,6 +471,9 @@ def restore_snapshots(
         logger.info("%s", _plan_line(i, len(plan), snap, parent))
     logger.info("  Total: %d snapshot(s) to restore", len(plan))
     logger.info("")
+
+    if before_transfer is not None:
+        before_transfer(plan)
 
     if dry_run:
         logger.info("Dry run - no changes made")

@@ -109,16 +109,22 @@ restore again. Why the option does not replace, and what a replacement
 must satisfy, is in \fIdocs/RESTORE-OVERWRITE.md\fR.
 .TP
 .B \-\-in-place
-Not implemented in this release. The command refuses and restores nothing
-(exit status 2). A restore receives each snapshot as a nested subvolume at
-\fIDESTINATION\fR/\fIname\fR and never replaces \fIDESTINATION\fR itself.
-To replace a location, restore into a staging directory, verify it, and
-swap the subvolumes yourself; the README's Strategy 2 gives the commands
-and the rollback. The running root filesystem can only be replaced from a
-rescue system.
+With \fB\-\-volume\fR: replace the volume by the restored snapshot. See
+\fBIN-PLACE RESTORE\fR below. Needs root.
+.TP
+.B \-\-undo
+With \fB\-\-in-place\fR: take the last in-place restore of the volume back,
+from wherever it got to.
+.TP
+.B \-\-resume
+With \fB\-\-in-place\fR: finish an in-place restore that was interrupted.
+.TP
+.B \-\-no-space-check
+With \fB\-\-in-place\fR: go on when the space the restore needs is not there
+or cannot be measured.
 .TP
 .B \-\-yes-i-know-what-i-am-doing
-Confirm dangerous operations. It does not unlock \fB\-\-in-place\fR.
+Confirm dangerous operations. \fB\-\-in-place\fR does not ask for it.
 .SS SSH Options
 .TP
 .B \-\-ssh-sudo
@@ -229,6 +235,52 @@ btrfs-backup-ng restore /mnt/backup/home /mnt/restore \\
     --all --no-fs-checks
 .fi
 .RE
+.SH IN-PLACE RESTORE
+\fBrestore \-\-volume\fR \fIPATH\fR \fB\-\-in-place\fR replaces a configured
+volume by one of its backed-up snapshots. Run it from a directory outside the
+volume.
+.PP
+The snapshot is restored into the volume's snapshot directory, unless it is
+still there, and checked: read-only, and carrying the identity the backup
+records for it. A writable snapshot of that copy is then exchanged with the
+volume in one step, after the volume has been unmounted everywhere, and the
+volume is mounted again with the options each mount had. Nothing is deleted.
+The volume that was replaced is kept, complete, in
+\fIDIR\fR/.btrfs-backup-ng.replaced/, where \fIDIR\fR is \fBsnapshot_dir\fR;
+its path is printed, with the command that frees its space.
+.PP
+It needs the snapshots outside the volume: an absolute \fBsnapshot_dir\fR on
+the same filesystem with \fBsnapshot_dir_subvolume\fR set, which
+.BR btrfs-backup-ng-migrate-history (1)
+arranges. A restore that does not fit the free space, or whose size cannot be
+measured, is refused before anything is transferred, since a filesystem that
+fills up also fails what is written to the volume;
+\fB\-\-no-space-check\fR goes on regardless.
+.PP
+Refused, with nothing changed: the running root, or a subvolume the running
+system is inside; a volume that a process has a working directory, an open or
+mapped file, or its program in, each named; subvolumes inside the volume;
+other filesystems mounted inside it; a directory of it mounted by itself; a
+mount point that systemd mounts on access, whose unit is named and has to be
+stopped for the time of the restore; an \fI/etc/fstab\fR entry that mounts the
+volume by \fBsubvolid=\fR; a volume that is the default subvolume of its
+filesystem; a snapper volume. A volume that is still mounted in a container,
+or in a service with mounts of its own, after it was unmounted for the system
+is refused with the process named, and mounted again as it was. A mount unit
+written by hand that names the volume by \fBsubvolid=\fR is not looked at.
+.PP
+An interrupted restore leaves both subvolumes whole, whether it was killed,
+interrupted from the keyboard, or a step failed. \fB\-\-resume\fR finishes it
+and \fB\-\-undo\fR takes it back, also when the volume was left unmounted; a
+new restore is refused until one of them has been run. One that was stopped
+before it got to the volume has only its preparations removed, by either.
+Neither does anything when the two subvolumes are not where the interrupted
+run left them.
+.PP
+A volume that is only reached inside the mount of the subvolume above it
+cannot be unmounted, so a file opened in the instant of the exchange stays
+with the replaced volume. Clients of a volume exported over NFS are not seen
+to have it open: stop the export for the time of the restore.
 .SH EXAMPLES
 .TP
 List available snapshots:
