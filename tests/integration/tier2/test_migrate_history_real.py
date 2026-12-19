@@ -544,6 +544,7 @@ def test_a_link_among_the_snapshots_is_refused(rig: _Rig, private: Path):
     assert "symbolic link" in said and not rig.new.exists()
     (rig.old / private.name).unlink()
     rig.to("--update-config")
+    os.chown(rig.old, 0, 0)
     _plant_link(rig.old / private.name, private)
     assert "symbolic link" in rig.migrate("--remove-originals", ok=False)
     assert private.exists() and rig.names(rig.old) == {*names, private.name}
@@ -570,6 +571,7 @@ def test_a_record_cannot_direct_a_deletion(rig: _Rig, private: Path):
     }
     (rig.new / RECORD_NAME).write_text(json.dumps(planted))
     rig.to()
+    os.chown(rig.old, 0, 0)
     rig.migrate("--remove-originals")
     assert private.exists() and not (rig.new / private.name).exists()
 
@@ -682,55 +684,85 @@ while True:
 """
 
 
-def test_an_exchanged_snapshot_is_not_deleted(rig: _Rig):
-    """The owner of the old directory puts another snapshot in the place of the
-    one being deleted, at each moment it is looked at."""
+OPEN_TO = {
+    "its owner": (lambda d: os.chown(d, 1234, 1234), "its owner, the user"),
+    "its group": (lambda d: d.chmod(0o775), "the group root"),
+    "everybody": (lambda d: d.chmod(0o757), "everybody"),
+    "a user by ACL": (
+        lambda d: subprocess.run(["setfacl", "-m", "u:4321:rwx", d], check=True),
+        "the user with the number 4321, by its ACL",
+    ),
+    "a group by ACL": (
+        lambda d: subprocess.run(["setfacl", "-m", "g:4321:rwx", d], check=True),
+        "the group with the number 4321, by its ACL",
+    ),
+}
+
+
+@pytest.mark.parametrize("who", OPEN_TO)
+def test_nothing_is_deleted_where_others_can_rename(rig: _Rig, who):
+    """Deleting by number is no protection on most kernels: they look the name
+    up again. So the question is who can rename, and the answer is in the
+    refusal, with the way out."""
     (name,) = rig.history(1)
-    other = "precious"
-    create_snapshot(rig.live, rig.old / other)
-    os.chown(rig.old, 1234, 1234)
+    create_snapshot(rig.live, rig.old / "precious")
     rig.to("--update-config")
-    kept = subvolume_info(rig.old / other)
-    original = subvolume_info(rig.old / name)
-    text = (rig.work / "vol.json").read_text()
-    assert kept and original
-    exchanged = 0
-    for n in range(1, 12):
+    opened, named = OPEN_TO[who]
+    opened(rig.old)
+
+    def there() -> dict[str, str]:
+        found = {p.name: subvolume_info(p) for p in rig.old.iterdir() if p.is_dir()}
+        return {info.uuid: n for n, info in found.items() if info}
+
+    kept = there()
+    for n in range(1, 4):
         attack = subprocess.Popen(
-            [sys.executable, "-c", EXCHANGE, str(rig.old), name, other, str(n)],
+            [sys.executable, "-c", EXCHANGE, str(rig.old), name, "precious", str(n)],
             stdout=subprocess.PIPE,
             text=True,
         )
-        assert attack.stdout and attack.stdout.readline() == "ready\n"
-        done = rig.command("migrate-history", str(rig.live), "--remove-originals")
-        attack.kill()
-        exchanged += "exchanged 0" in attack.stdout.read()
-        attack.wait()
-        left = {
-            info.uuid: path
-            for path in rig.old.iterdir()
-            if path.is_dir() and (info := subvolume_info(path))
-        }
-        assert kept.uuid in left, f"{n}: {done.stdout + done.stderr}"
-        assert (original.uuid in left) == ("deleted /" not in done.stdout)
-        # As it was, for the next moment.
-        if original.uuid not in left:
-            create_snapshot(rig.new / name, rig.old / "again")
-            for path in (rig.old / name, rig.old / other):
-                if path.exists():
-                    path.rename(rig.old / "kept")
-            (rig.old / "again").rename(rig.old / name)
-            (rig.old / "kept").rename(rig.old / other)
-            again = subvolume_info(rig.old / name)
-            assert again
-            text = text.replace(original.uuid, again.uuid)
-            original = again
-            (rig.work / "vol.json").write_text(text)
-        elif left[kept.uuid].name == name:
-            (rig.old / name).rename(rig.old / "kept")
-            (rig.old / other).rename(rig.old / name)
-            (rig.old / "kept").rename(rig.old / other)
-    assert exchanged >= 3, "the attack took place"
+        try:
+            assert attack.stdout and attack.stdout.readline() == "ready\n"
+            said = rig.migrate("--remove-originals", ok=None)
+        finally:
+            attack.kill()
+            attack.wait()
+        assert "Nothing was deleted" in said and named in said, said
+        assert set(there()) == set(kept)
+    if there() != kept:  # exchanged by the last attack: as it was
+        (rig.old / name).rename(rig.old / "x")
+        (rig.old / "precious").rename(rig.old / name)
+        (rig.old / "x").rename(rig.old / "precious")
+    way_out = said[said.index("removed: ") + 9 :].splitlines()[0]
+    assert str(rig.old) in way_out
+    subprocess.run(way_out, shell=True, check=True)
+    rig.migrate("--remove-originals")
+    assert rig.names(rig.old) == set() and (rig.old / "precious").exists()
+
+
+def test_an_acl_entry_its_mask_takes_the_right_from_does_not_count(rig: _Rig):
+    rig.history(1)
+    rig.to("--update-config")
+    subprocess.run(["setfacl", "-m", "u:4321:rwx,m::r-x", rig.old], check=True)
+    rig.migrate("--remove-originals")
+    assert rig.names(rig.old) == set()
+
+
+def test_a_directory_opened_to_others_after_the_first_look(rig: _Rig):
+    names = rig.history(2)
+    rig.to("--update-config")
+    hook = (
+        "import os\nfrom btrfs_backup_ng.core import migrate\n"
+        "first = migrate.HistoryMigration.removable\n"
+        "def then_opened(self):\n"
+        "    found = first(self)\n"
+        "    os.chown(self.sources[0].fd, 1234, -1)\n"
+        "    return found\n"
+        "migrate.HistoryMigration.removable = then_opened\n"
+    )
+    said = rig.migrate("--remove-originals", ok=False, env={"BBNG_HOOK": hook})
+    assert "was kept" in said and "its owner" in said
+    assert rig.names(rig.old) == set(names)
 
 
 def test_an_exchange_while_copying_blocks_nothing(rig: _Rig, private: Path):

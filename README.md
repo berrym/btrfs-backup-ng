@@ -654,7 +654,12 @@ Every copy is checked before it appears in the new place: read-only, the `receiv
 
 `--remove-originals` checks each pair again, and deletes nothing unless every original has such a copy. If retention has deleted a copy in the meantime, it says so and prints the command that deletes the original.
 
-It needs root, refuses snapper volumes and `/`, refuses a `DIR` that would put the snapshots inside the volume by any path, and refuses symbolic links among the snapshots and at the directories that hold them. `--remove-originals` needs Linux 5.7 or later. `DIR/.btrfs-backup-ng.migrate` is its own directory, open to root only. Copies are made in there, and it records which originals were copied, which is what `--remove-originals` goes by. Keep it until the originals are gone. What an interrupted run leaves in it, the next run removes.
+It needs root, refuses snapper volumes and `/`, refuses a `DIR` that would put the snapshots inside the volume by any path, and refuses symbolic links among the snapshots and at the directories that hold them. `DIR/.btrfs-backup-ng.migrate` is its own directory, open to root only. Copies are made in there, and it records which originals were copied, which is what `--remove-originals` goes by. Keep it until the originals are gone. What an interrupted run leaves in it, the next run removes.
+
+`--remove-originals` has two requirements of its own. Copying with `--to`, and every other command, has neither.
+
+- **Linux 5.7 or later.** It deletes a snapshot by its number, not by its name, and the kernel has deleted by number since 5.7. On an older kernel it is refused.
+- **An old snapshot directory that only root can change.** Deleting by number does not by itself prevent the wrong snapshot from being deleted: the kernel reads the name that number has, then looks the name up again and deletes what it finds, and whoever can rename in the directory can put another snapshot under that name in between. The Linux releases up to 7.3 do not check that what they found has the number asked for. Some distribution kernels do, and the deletion fails there instead; `--remove-originals` does not count on it. It deletes nothing while the directory has an owner other than root, write permission for the group or for others, or an ACL entry that grants it. The refusal names the directory and who can change it, and prints the command that makes it root's alone.
 
 A snapshot that a copy could not stand for stops the migration before anything is copied, and is named: one that is writable, that had a subvolume put into it later, or whose nested subvolume was in an immutable directory. Rename or delete it to go on without it.
 

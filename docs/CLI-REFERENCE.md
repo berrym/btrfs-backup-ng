@@ -494,10 +494,12 @@ btrfs-backup-ng migrate-history VOLUME --remove-originals [--dry-run]
 |--------|-------------|
 | `--to DIR` | Copy the snapshots to `DIR/<volume name>`; `DIR` is a btrfs subvolume outside the volume, on the same filesystem, and is not created |
 | `--update-config` | With `--to`: write `snapshot_dir` and `snapshot_dir_subvolume` into the configuration file instead of printing them; nothing else in it changes |
-| `--remove-originals` | Delete the originals; refused unless the configuration names the new place and every original has a verified copy there |
+| `--remove-originals` | Delete the originals; refused unless the configuration names the new place, every original has a verified copy there, and only root can change the old directory |
 | `--dry-run` | Show what would be done without making changes |
 
 Needs root. Copying deletes nothing and can be run again, also after an interruption. Exit status: `0` when what was asked is done, `1` when it was refused or failed.
+
+`--remove-originals` needs Linux 5.7 or later, for deletion by subvolume number; `--to` does not. Deletion by number does not by itself prevent a renamed snapshot from being deleted in another's place: the Linux releases up to 7.3 look the name up again without checking the number, and only some distribution kernels check it. `--remove-originals` therefore deletes nothing while anybody but root can change the old snapshot directory, by owner, mode or ACL. The refusal names the directory and who can change it, and prints the command that makes it root's alone.
 
 ---
 

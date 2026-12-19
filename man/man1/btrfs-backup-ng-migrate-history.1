@@ -83,13 +83,29 @@ Refused or failed. The message says why and what to do.
 Symbolic links among the snapshots, and at the directories that hold them, are
 refused. So are snapper volumes and the running root.
 .PP
-\fB\-\-remove\-originals\fR needs Linux 5.7 or later: it deletes a snapshot by its
-number, not by its name, which could be given to another one in between.
-.PP
 A snapshot that a copy could not stand for stops the migration before anything
 is copied, and is named: one that is writable, that had a subvolume put into it
 later, or whose nested subvolume was in an immutable directory. Rename or delete
 it to go on without it.
+.SH REMOVING THE ORIGINALS
+\fB\-\-remove\-originals\fR needs Linux 5.7 or later, and is refused on an older
+kernel. It deletes a snapshot by its number, not by its name, and the kernel
+has deleted by number since 5.7. Copying with \fB\-\-to\fR, and every other
+command, does not need it.
+.PP
+Deleting by number does not by itself prevent the wrong snapshot from being
+deleted. The kernel reads the name that number has, then looks the name up
+again and deletes what it finds. Whoever can rename in the directory can put
+another snapshot under that name in between. The Linux releases up to 7.3 do
+not check that what they found has the number asked for. Some distribution
+kernels do, and the deletion fails there instead; this command does not count
+on it.
+.PP
+So \fB\-\-remove\-originals\fR deletes nothing while anybody but root can
+change the old snapshot directory: an owner other than root, write permission
+for the group or for others, or an ACL entry that grants it. The refusal names
+the directory and who can change it, and prints the command that makes it
+root's alone. Run that command, then \fB\-\-remove\-originals\fR again.
 .SH EXAMPLES
 .nf
 sudo btrfs subvolume create /snapshots

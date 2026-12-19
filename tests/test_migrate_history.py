@@ -9,10 +9,12 @@ it touches anything, and the edit it makes to the configuration file.
 from __future__ import annotations
 
 import ast
+import errno
 import importlib
 import io
 import json
 import os
+import stat
 import struct
 import tomllib
 import types
@@ -827,3 +829,97 @@ def test_a_device_the_mount_table_only_calls_root(tmp_path, monkeypatch):
     assert toplevel._source(mount, tmp_path) == f"UUID={RIGHT}"
     there = toplevel._Mount("/", "/", "btrfs", str(tmp_path))
     assert toplevel._source(there, tmp_path) == str(tmp_path)
+
+
+# ------------------------------------------- who else can rename in a directory
+
+
+def _acl(*entries: tuple[int, int, int]) -> bytes:
+    return b"\x02\0\0\0" + b"".join(struct.pack("<HHI", *entry) for entry in entries)
+
+
+class TestWhoElseCanRename:
+    """Deleting a snapshot is safe only where nobody else can rename one."""
+
+    @pytest.fixture
+    def directory(self, tmp_path, monkeypatch):
+        fd = os.open(tmp_path, os.O_RDONLY)
+        state = {"uid": 0, "mode": 0o755, "acl": None}
+        real = os.fstat(fd)
+
+        def fstat(_fd):
+            values = list(real)
+            values[0] = stat.S_IFDIR | state["mode"]
+            values[4] = state["uid"]
+            values[5] = 0
+            return os.stat_result(values)
+
+        def getxattr(_fd, _name):
+            if state["acl"] is None:
+                raise OSError(errno.ENODATA, "no ACL")
+            return state["acl"]
+
+        monkeypatch.setattr(migrate.os, "fstat", fstat)
+        monkeypatch.setattr(migrate.os, "getxattr", getxattr)
+        yield fd, state
+        os.close(fd)
+
+    def test_root_s_own_directory_is_nobody_else_s(self, directory):
+        fd, _state = directory
+        assert migrate.other_writers(fd) == []
+        assert migrate._root_only(fd, Path("/d")) is None
+
+    def test_an_owner_counts_whatever_the_mode_says(self, directory):
+        fd, state = directory
+        state.update(uid=os.getuid() or 65534, mode=0o500)
+        (who,) = migrate.other_writers(fd)
+        assert who.startswith("its owner, the user")
+        assert "chown root /d && chmod go-w /d" in str(
+            migrate._root_only(fd, Path("/d"))
+        )
+
+    @pytest.mark.parametrize(
+        "mode, who", [(0o775, ["the group root"]), (0o757, ["everybody"])]
+    )
+    def test_the_mode(self, directory, mode, who):
+        fd, state = directory
+        state["mode"] = mode
+        assert migrate.other_writers(fd) == who
+        said = str(migrate._root_only(fd, Path("/a dir")))
+        assert said.endswith("chmod go-w '/a dir'") and "chown" not in said
+
+    def test_an_acl_names_who_and_its_mask_decides(self, directory):
+        fd, state = directory
+        entries = [(1, 7, 0), (2, 7, 4321), (2, 7, 0), (4, 5, 0), (8, 6, 4322)]
+        state.update(mode=0o775, acl=_acl(*entries, (16, 7, 0), (32, 5, 0)))
+        assert migrate.other_writers(fd) == [
+            "the user with the number 4321, by its ACL",
+            "the group with the number 4322, by its ACL",
+        ]
+        assert "setfacl -b /d && chmod go-w /d" in str(
+            migrate._root_only(fd, Path("/d"))
+        )
+        state.update(mode=0o755, acl=_acl(*entries, (16, 5, 0), (32, 5, 0)))
+        assert migrate.other_writers(fd) == []
+        state["acl"] = _acl((1, 7, 0), (4, 7, 0), (16, 7, 0), (32, 5, 0))
+        assert migrate.other_writers(fd) == ["the group root"]
+
+    @pytest.mark.parametrize("acl", [b"\x02\0\0\0\x01", b"\x03\0\0\0" + b"\0" * 8])
+    def test_an_acl_that_cannot_be_read_is_somebody_s(self, directory, acl):
+        fd, state = directory
+        state["acl"] = acl
+        assert migrate.other_writers(fd) == [
+            "whoever its ACL names, which cannot be read"
+        ]
+
+    def test_another_error_reading_the_acl_is_not_an_answer(
+        self, directory, monkeypatch
+    ):
+        fd, _state = directory
+
+        def denied(_fd, _name):
+            raise OSError(errno.EIO, "broken")
+
+        monkeypatch.setattr(migrate.os, "getxattr", denied)
+        with pytest.raises(OSError):
+            migrate.other_writers(fd)

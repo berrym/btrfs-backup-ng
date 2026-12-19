@@ -36,9 +36,11 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import grp
 import json
 import logging
 import os
+import pwd
 import shlex
 import stat
 import struct
@@ -81,6 +83,8 @@ _COMMAND_END = 21
 _ATTRIBUTE_MTIME = 10
 _ATTRIBUTE_PATH = 15
 
+_ACL_USER, _ACL_GROUP_OWNER, _ACL_GROUP, _ACL_MASK = 2, 4, 8, 16
+
 
 class MigrationRefused(__util__.AbortError):
     """The migration cannot be done as asked; nothing was changed."""
@@ -112,6 +116,78 @@ def copy_acls(from_fd: int, to_fd: int) -> None:
                     raise
         else:
             os.setxattr(to_fd, name, value)
+
+
+def _named(kind: str, number: int) -> str:
+    try:
+        if kind == "user":
+            return f"the user {pwd.getpwuid(number).pw_name}"
+        return f"the group {grp.getgrgid(number).gr_name}"
+    except KeyError:
+        return f"the {kind} with the number {number}"
+
+
+def other_writers(fd: int) -> list[str]:
+    """Who besides root can rename what is in the directory open at ``fd``.
+
+    Its owner counts whatever the mode says, being able to change that. So does
+    every group, root's too: who is in it is not this command's to know.
+    """
+    status = os.fstat(fd)
+    who = []
+    if status.st_uid != 0:
+        who.append(f"its owner, {_named('user', status.st_uid)}")
+    try:
+        acl = os.getxattr(fd, "system.posix_acl_access")
+    except OSError as e:
+        if e.errno not in (errno.ENODATA, errno.EOPNOTSUPP):
+            raise
+        acl = b""
+    entries = [struct.unpack_from("<HHI", acl, at) for at in range(4, len(acl) - 7, 8)]
+    if len(acl) % 8 != 4 * bool(acl) or (acl and acl[:4] != b"\x02\0\0\0"):
+        who.append("whoever its ACL names, which cannot be read")
+        entries = []
+    # With an ACL the group bits of the mode are its mask, and its entries say
+    # who the mask is for.
+    mask = next((perm for tag, perm, _ in entries if tag == _ACL_MASK), 7)
+    if not entries and status.st_mode & stat.S_IWGRP:
+        who.append(_named("group", status.st_gid))
+    for tag, perm, number in entries:
+        if not perm & mask & 2:
+            continue
+        if tag == _ACL_USER and number != 0:
+            who.append(f"{_named('user', number)}, by its ACL")
+        elif tag == _ACL_GROUP_OWNER:
+            who.append(_named("group", status.st_gid))
+        elif tag == _ACL_GROUP:
+            who.append(f"{_named('group', number)}, by its ACL")
+    if status.st_mode & stat.S_IWOTH:
+        who.append("everybody")
+    return who
+
+
+def _root_only(fd: int, shown: Path) -> str | None:
+    """Why nothing may be deleted in the directory, or None.
+
+    A subvolume is deleted by its number, and most kernels look up the name
+    that number has and delete whatever has the name a moment later; Linux
+    7.3 as released still does. Whoever can rename in the directory can make
+    that another snapshot.
+    """
+    who = other_writers(fd)
+    if not who:
+        return None
+    path = shlex.quote(str(shown))
+    commands = [f"chown root {path}"] * (os.fstat(fd).st_uid != 0)
+    if any("ACL" in one for one in who):
+        commands.append(f"setfacl -b {path}")
+    commands.append(f"chmod go-w {path}")
+    return (
+        f"{shown} can be changed by {'; '.join(who)}. Whoever can rename a "
+        "snapshot there while another is being deleted can have a different one "
+        "deleted in its place, so the directory has to be root's alone while "
+        f"the originals are removed: {' && '.join(commands)}"
+    )
 
 
 def refuse_links(start: Path, below: str) -> None:
@@ -1283,6 +1359,9 @@ class HistoryMigration:
                 "place. Nothing was deleted. Delete the originals with `btrfs subvolume "
                 "delete`, or run this with a later kernel."
             )
+        for source in self.sources:
+            if (open_to := _root_only(source.fd, source.shown)) is not None:
+                raise MigrationRefused(f"Nothing was deleted: {open_to}")
         never: list[Original] = []
         gone: list[Original] = []
         reasons: list[str] = []
@@ -1338,7 +1417,10 @@ class HistoryMigration:
 
     def remove(self, original: Original) -> None:
         """Delete one original, having looked at it and its copy once more."""
-        problem = self._problem_with_copy(original)
+        # First: who cannot rename there now cannot make themselves able to.
+        problem = _root_only(original.source.fd, original.source.shown)
+        if problem is None:
+            problem = self._problem_with_copy(original)
         if problem is None:
             problem = self._held_back(original)
         if problem is not None:
