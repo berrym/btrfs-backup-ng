@@ -11,10 +11,11 @@ import shlex
 import stat
 import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, cast
 
 from .. import __util__, lifecycle
 from ..endpoint.raw_metadata import StructureVerdict
@@ -32,6 +33,9 @@ from .space import (
     check_space_availability,
     format_space_check,
 )
+
+if TYPE_CHECKING:
+    from ..sshutil.lock import RemoteLockManager
 
 logger = logging.getLogger(__name__)
 
@@ -987,7 +991,10 @@ def _estimate_transfer_size(snapshot, parent) -> Optional[SizeEstimate]:
     measurement it always had.
     """
     endpoint = getattr(snapshot, "endpoint", None)
-    measure = getattr(endpoint, "measure_transfer_size", None)
+    measure = cast(
+        "Callable[[Any, Any], Optional[SizeEstimate]] | None",
+        getattr(endpoint, "measure_transfer_size", None),
+    )
     if callable(measure):
         return measure(snapshot, parent)
     parent_path = str(parent.get_path()) if parent is not None else None
@@ -2842,7 +2849,7 @@ def _received_artifact_of(destination_endpoint, snapshot) -> str:
     return _destination_subvolume(destination_endpoint, source_path)
 
 
-def _lock_store_of(destination_endpoint):
+def _lock_store_of(destination_endpoint: Any) -> Optional["RemoteLockManager"]:
     """The manager over the store ``destination_endpoint``'s receiving locks
     live in, or None where it has none to offer: an endpoint without a lock
     store, or a stand-in."""
@@ -2850,7 +2857,9 @@ def _lock_store_of(destination_endpoint):
     if not callable(manager_of):
         return None
     try:
-        return manager_of()
+        # The attribute is the endpoint's factory for its own manager; the
+        # cast states what it hands out, for the callers that read the clock.
+        return cast("RemoteLockManager", manager_of())
     except Exception as e:  # noqa: BLE001 - no store is an answer, reported by the caller
         logger.debug("No lock store for %s: %s", destination_endpoint, e)
         return None

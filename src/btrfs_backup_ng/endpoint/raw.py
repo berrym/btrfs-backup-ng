@@ -23,10 +23,10 @@ import shutil
 import socket
 import subprocess
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional, TypedDict
+from typing import Any, Optional, TypedDict, cast
 
 from btrfs_backup_ng import __util__
 from btrfs_backup_ng.__logger__ import logger
@@ -764,7 +764,9 @@ class RawEndpoint(Endpoint):
         for candidate in candidates:
             # A listing entry without a name is skipped, not fatal: this method
             # promises never to raise, and three callers rely on that.
-            candidate_name = getattr(candidate, "get_name", None)
+            candidate_name = cast(
+                "Callable[[], str] | None", getattr(candidate, "get_name", None)
+            )
             if not callable(candidate_name):
                 continue
             try:
@@ -774,7 +776,9 @@ class RawEndpoint(Endpoint):
 
         found: dict[str, Any] = {}
         for snapshot in snapshots:
-            get_name = getattr(snapshot, "get_name", None)
+            get_name = cast(
+                "Callable[[], str] | None", getattr(snapshot, "get_name", None)
+            )
             if not callable(get_name):
                 continue
             try:
