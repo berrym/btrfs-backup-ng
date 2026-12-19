@@ -99,6 +99,7 @@ class TestStreamIdentityTwoHop:
         assert dest.correspondent_of(s_listed).get_name() == FIRST
         assert set(dest.correspondents_of([s_listed])) == {FIRST}
 
+    @pytest.mark.requires_tool("bash")
     def test_a_truncated_second_hop_receive_does_not_correspond(
         self, btrfs_three_volumes
     ):
@@ -110,9 +111,12 @@ class TestStreamIdentityTwoHop:
         send_snapshot(original, second)  # O -> S
 
         # S -> R, truncated: only the first 4 KiB of the stream reach receive.
+        # bash, not sh: pipefail is a bash option, and /bin/sh is dash on
+        # Debian and Ubuntu, where `sh -c "set -o pipefail; ..."` exits before
+        # the pipeline has run at all and leaves nothing to look at.
         pipeline = subprocess.run(
             [
-                "sh",
+                "bash",
                 "-c",
                 "set -o pipefail; btrfs send "
                 + str(second / FIRST)
