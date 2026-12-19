@@ -35,6 +35,7 @@ __all__ = [
     "date_to_str",
     "str_to_date",
     "is_btrfs",
+    "is_placeholder",
     "is_subvolume",
     "is_mounted",
     "get_mount_info",
@@ -976,6 +977,26 @@ def is_subvolume(path: str | Path) -> bool:
     result = st.st_ino == SUBVOLUME_ROOT_INODE
     logger.debug("  -> Inode is %d, result is %r", st.st_ino, result)
     return result
+
+
+#: A snapshot does not contain the subvolumes nested in its source. It has an
+#: empty directory with this inode number in the place of each, and no other
+#: directory on btrfs has that number.
+SUBVOLUME_PLACEHOLDER_INODE = 2
+
+
+def is_placeholder(path: str | Path) -> bool:
+    """Whether ``path`` is the empty directory that a snapshot has where a
+    subvolume was nested in its source. Never through a link."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return (
+        stat_module.S_ISDIR(st.st_mode)
+        and st.st_ino == SUBVOLUME_PLACEHOLDER_INODE
+        and is_btrfs(path)
+    )
 
 
 @dataclass(frozen=True)
