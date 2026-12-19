@@ -111,6 +111,10 @@ See \fBbtrfs-backup-ng-verify\fR(1).
 .B estimate
 Estimate backup transfer sizes before execution.
 See \fBbtrfs-backup-ng-estimate\fR(1).
+.TP
+.B migrate-history
+Move a volume's snapshots to a subvolume outside the volume.
+See \fBbtrfs-backup-ng-migrate-history\fR(1).
 .SH CONFIGURATION
 Configuration files use TOML format and are searched in this order:
 .IP 1. 3
@@ -164,7 +168,10 @@ used to have its mount point rebuilt on the root filesystem and the backup
 written there, and an absolute \fBsnapshot_dir\fR that was not mounted had the
 snapshots written to the root filesystem, where they succeed. Mount the
 filesystem, correct the path, or create the directory once by hand, and run
-again.
+again. A mount point exists even with nothing mounted on it:
+\fBsnapshot_dir_subvolume\fR, the UUID an absolute \fBsnapshot_dir\fR must have,
+makes sure of the right one. See
+.BR btrfs-backup-ng-config (1).
 .TP
 .B An output location is created.
 Where a command was asked to put something new: the \fBrestore\fR destination,
@@ -404,6 +411,7 @@ Configuration error.
 .BR btrfs-backup-ng-restore (1),
 .BR btrfs-backup-ng-verify (1),
 .BR btrfs-backup-ng-estimate (1),
+.BR btrfs-backup-ng-migrate-history (1),
 .BR btrfs-backup-ng-config (1),
 .BR btrfs-backup-ng-install (1),
 .BR btrfs (8),

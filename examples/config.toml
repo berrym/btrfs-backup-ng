@@ -11,6 +11,9 @@
 [global]
 # Directory for storing snapshots (relative to volume path or absolute)
 snapshot_dir = ".snapshots"
+# With an absolute snapshot_dir: the UUID of the subvolume it must be. Anything
+# else found there, or the bare mount point, is refused.
+# snapshot_dir_subvolume = "01234567-89ab-cdef-0123-456789abcdef"
 
 # Timestamp format for snapshot names (strftime format)
 timestamp_format = "%Y%m%d-%H%M%S"

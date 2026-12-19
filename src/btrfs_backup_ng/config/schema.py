@@ -322,6 +322,8 @@ class VolumeConfig:
         path: Path to the btrfs subvolume to back up
         snapshot_prefix: Prefix for snapshot names
         snapshot_dir: Directory to store snapshots (relative to volume or absolute)
+        snapshot_dir_subvolume: uuid of the subvolume an absolute snapshot_dir
+            must be; any other, or a bare mount point, is refused
         targets: List of backup targets for this volume
         retention: Volume-specific retention policy (overrides global)
         enabled: Whether this volume is enabled for backup
@@ -335,6 +337,7 @@ class VolumeConfig:
     # __post_init__, so it is typed str for consumers.
     snapshot_prefix: str = None  # type: ignore[assignment]
     snapshot_dir: str = ".snapshots"
+    snapshot_dir_subvolume: Optional[str] = None
     targets: list[TargetConfig] = field(default_factory=list)
     retention: Optional[RetentionConfig] = None
     # Retention for this volume's SOURCE snapshots only, overriding `retention`.
@@ -367,6 +370,7 @@ class GlobalConfig:
 
     Attributes:
         snapshot_dir: Default snapshot directory for all volumes
+        snapshot_dir_subvolume: uuid of the subvolume that directory must be
         timestamp_format: Format string for snapshot timestamps
         incremental: Whether to use incremental transfers by default
         log_file: Path to log file (None for no file logging)
@@ -393,6 +397,7 @@ class GlobalConfig:
     """
 
     snapshot_dir: str = ".snapshots"
+    snapshot_dir_subvolume: Optional[str] = None
     timestamp_format: str = "%Y%m%d-%H%M%S"
     incremental: bool = True
     log_file: Optional[str] = None

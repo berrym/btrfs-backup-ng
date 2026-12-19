@@ -381,10 +381,15 @@ class TestTheOneQuestion:
         monkeypatch.setattr(util, "backup_source_problems", lambda p, **kw: [])
         asked = []
         monkeypatch.setattr(
-            util, "snapshot_dir_problems", lambda d, s: asked.append((d, s)) or ["no"]
+            util,
+            "snapshot_dir_problems",
+            lambda *a: asked.append(a) or ["no"],
         )
         assert backup_volume_problems("/x", snapshot_dir="/snaps") == ["no"]
-        assert asked == [("/snaps", "/x")]
+        assert backup_volume_problems(
+            "/x", snapshot_dir="/snaps", snapshot_dir_subvolume="u"
+        ) == ["no"]
+        assert asked == [("/snaps", "/x", None), ("/snaps", "/x", "u")]
 
     def test_a_snapper_volume_asks_about_its_config_not_its_snapshot_dir(
         self, monkeypatch
@@ -539,6 +544,7 @@ class TestValidateAndDoctor:
         native.is_snapper_source.return_value = False
         native.snapper = None
         native.snapshot_dir = str(disks.b)
+        native.snapshot_dir_subvolume = None
         snapper = MagicMock()
         snapper.path = str(tmp_path / "srv")
         snapper.is_snapper_source.return_value = True

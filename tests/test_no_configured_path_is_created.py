@@ -38,7 +38,9 @@ Categories:
                restore and verify engines, whose destination is always an
                output location.
     BELOW      creation strictly below a verified base: the primitive, or
-               mkdtemp, or a remote ``mkdir`` inside an ``[ -d target ]`` guard.
+               mkdtemp, or ``os.mkdir(name, dir_fd=...)``, whose base is open
+               and so exists, or a remote ``mkdir`` inside an ``[ -d target ]``
+               guard.
     PRIMITIVE  the helpers in ``__util__`` that everything else uses.
     MESSAGE    a string that mentions mkdir and is never run: error text.
 """
@@ -94,6 +96,12 @@ REGISTRY: dict[str, tuple[str, ...]] = {
     # The writer lock lives in .snapshots below a target that must already
     # exist; .snapshots itself is made when missing, as the first slot would.
     "core/layout.py::SnapperLayout.writer_lock": (BELOW,),
+    # In the --to subvolume, through a descriptor on it once it is verified: the
+    # root-only directory, and in that the volume's own directory, renamed into
+    # place complete, and the one a copy is received in.
+    "core/migrate.py::_Workspace.create": (BELOW,),
+    "core/migrate.py::HistoryMigration.prepare": (BELOW,),
+    "core/migrate.py::HistoryMigration._received": (BELOW,),
     "core/operations.py::_snapper_prepare_slot": (BELOW,),
     "endpoint/common.py::Endpoint.snapshot": (BELOW,),
     "endpoint/local.py::LocalEndpoint._prepare": (BELOW,),
@@ -131,6 +139,8 @@ REGISTRY: dict[str, tuple[str, ...]] = {
     "core/state.py::OperationRecord.save": (STATE,),
     "core/state.py::OperationManager._ensure_state_dir": (STATE, STATE, STATE),
     "endpoint/common.py::_secure_lock_dir": (STATE,),
+    # /run/btrfs-backup-ng/top-level, where the private mount goes.
+    "core/toplevel.py::_make_mount_point": (STATE, STATE),
     # The lock directory a local acquire takes: one component, mkdirat against
     # a descriptor on a store that is already open, so no ancestor can be
     # built; this program's own lock state, beside the backups it protects.
@@ -219,8 +229,17 @@ class _Scanner(ast.NodeVisitor):
                     and kw["parents"].value is False
                 )
             could_build = parents_true or name in ("makedirs", "copytree")
+            text = f"{name}()"
+            if (
+                name == "mkdir"
+                and isinstance(f, ast.Attribute)
+                and isinstance(f.value, ast.Name)
+                and f.value.id == "os"
+                and "dir_fd" in kw
+            ):
+                text = "mkdir(dir_fd)"
             self.sites.append(
-                _Site(self._key(), "call", f"{name}()", node.lineno, could_build)
+                _Site(self._key(), "call", text, node.lineno, could_build)
             )
         self.generic_visit(node)
 
@@ -305,6 +324,10 @@ class TestEveryCreationSiteIsClassified:
             "    return ['mkdir', p]\n"
             "def f(p):\n"
             "    Path(p).mkdir(exist_ok=True)\n"
+            "def g(p, fd):\n"
+            "    os.mkdir(p, dir_fd=fd)\n"
+            "def h(p):\n"
+            "    os.mkdir(p)\n"
         )
         tree = ast.parse(src.read_text())
         _strip_docstrings(tree)
@@ -318,7 +341,14 @@ class TestEveryCreationSiteIsClassified:
             ("d", "string", False),
             ("e", "string", False),
             ("f", "call", False),
+            ("g", "call", False),
+            ("h", "call", False),
         ]
+        assert [s.text for s in scanner.sites[-3:]] == [
+            "mkdir()",
+            "mkdir(dir_fd)",
+            "mkdir()",
+        ], "only a mkdir in an open directory is told apart from one by path"
 
     def test_no_unregistered_creation_site(self):
         grouped = _by_key(scan_package())
@@ -380,15 +410,20 @@ class TestEveryCreationSiteIsClassified:
         assert not blind, f"only BELOW/STATE creation is allowed there: {blind}"
 
     def test_a_below_site_cannot_build_an_ancestor(self):
-        """A BELOW call must be the primitive (which has no parents mode) or
-        mkdtemp (which makes one directory and never a parent); a BELOW shell
+        """A BELOW call must be the primitive (which has no parents mode),
+        mkdtemp or mkdir in an open directory (which make one directory and
+        never a parent, and fail when the base is gone); a BELOW shell
         string may say mkdir -p only inside an ``[ -d target ]`` guard.
         Anything else could rebuild a missing base -- the exact defect."""
         offenders = []
         for _, site, cat in _registered_pairs():
             if cat != BELOW:
                 continue
-            if site.kind == "call" and site.text not in ("create_below()", "mkdtemp()"):
+            if site.kind == "call" and site.text not in (
+                "create_below()",
+                "mkdtemp()",
+                "mkdir(dir_fd)",
+            ):
                 offenders.append(site)
             if site.kind == "string" and site.could_build:
                 offenders.append(site)

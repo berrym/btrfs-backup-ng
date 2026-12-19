@@ -10,10 +10,15 @@ import errno
 import os
 from collections.abc import Iterator
 import stat as stat_module
+import platform
 import re
+import shlex
 import shutil
+import struct
 import subprocess
 import time
+import uuid as uuid_module
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -47,6 +52,7 @@ __all__ = [
 
 DATE_FORMAT = "%Y%m%d-%H%M%S"
 MOUNTS_FILE = "/proc/mounts"
+FSTAB_FILE = "/etc/fstab"
 
 
 class AbortError(Exception):
@@ -891,13 +897,15 @@ def iter_mounts(mounts_file: str | None = None) -> Iterator[tuple[str, str, str]
 def mount_holding(path: str | Path) -> tuple[str, str, str] | None:
     """``(device, mount_point, fs_type)`` of the mount whose tree holds ``path``:
     the longest mount point that is the path or an ancestor of it, or None
-    when the mount table names none (a path outside every mount)."""
+    when the mount table names none (a path outside every mount). Of several
+    mounts on one mount point the last one hides the others, as btrfs hides the
+    autofs that mounted it."""
     path = Path(path).resolve()
     best: tuple[str, str, str] | None = None
     for device, mount_point, fs_type in iter_mounts():
         prefix = Path(mount_point)
         if path == prefix or path.is_relative_to(prefix):
-            if best is None or len(mount_point) > len(best[1]):
+            if best is None or len(mount_point) >= len(best[1]):
                 best = (device, mount_point, fs_type)
     logger.debug("Mount holding %s: %s", path, best)
     return best
@@ -968,6 +976,187 @@ def is_subvolume(path: str | Path) -> bool:
     result = st.st_ino == SUBVOLUME_ROOT_INODE
     logger.debug("  -> Inode is %d, result is %r", st.st_ino, result)
     return result
+
+
+@dataclass(frozen=True)
+class SubvolumeInfo:
+    """What btrfs records about one subvolume. A uuid that is not set is ""."""
+
+    uuid: str
+    parent_uuid: str
+    received_uuid: str
+    read_only: bool
+    #: Its number on this filesystem, never used again for another.
+    tree_id: int = 0
+
+    @property
+    def stream_uuid(self) -> str:
+        """The uuid a ``btrfs send`` of it carries, and a receive records."""
+        return self.received_uuid or self.uuid
+
+
+#: ``struct btrfs_ioctl_get_subvol_info_args`` up to ``received_uuid``, and its
+#: whole size: treeid, name, parent_id, dirid, generation, flags, three uuids.
+_SUBVOL_INFO = struct.Struct("=Q256sQQQQ16s16s16s")
+_SUBVOL_INFO_SIZE = 504
+_ROOT_READ_ONLY = 1
+
+
+def btrfs_ioctl_number(
+    number: int, size: int, *, read: bool = False, magic: int = 0x94
+) -> int:
+    """The request number of btrfs ioctl ``number``, which reads or writes
+    ``size`` bytes. The direction bits differ by architecture. ``magic`` is
+    btrfs's own letter, or that of the calls all filesystems share."""
+    if platform.machine().startswith(("ppc", "mips", "sparc", "alpha")):
+        direction = 2 << 29 if read else 4 << 29
+    else:
+        direction = 2 << 30 if read else 1 << 30
+    return direction | size << 16 | magic << 8 | number
+
+
+def subvolume_info(path: str | Path) -> SubvolumeInfo | None:
+    """The identity of the subvolume rooted at ``path``; None when ``path`` is a
+    directory inside a subvolume, or not on btrfs at all. Follows a symbolic
+    link; ``subvolume_info_at`` is for where one must not be."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        return subvolume_info_at(fd)
+    finally:
+        os.close(fd)
+
+
+def subvolume_info_at(fd: int) -> SubvolumeInfo | None:
+    """``subvolume_info`` of an open directory.
+
+    Asked of the kernel (``BTRFS_IOC_GET_SUBVOL_INFO``, 4.18 and later), not of
+    ``btrfs subvolume show``: it needs no privilege beyond opening the
+    directory, so a backup that does not run as root can check it too. The
+    kernel also says whether this is btrfs, which the mount table only says of
+    a path. Raises ``OSError`` when the question could not be asked.
+    """
+    if os.fstat(fd).st_ino != SUBVOLUME_ROOT_INODE:
+        return None
+    raw = bytearray(_SUBVOL_INFO_SIZE)
+    try:
+        fcntl.ioctl(fd, btrfs_ioctl_number(60, _SUBVOL_INFO_SIZE, read=True), raw)
+    except OSError as e:
+        if e.errno == errno.ENOTTY and not is_btrfs(f"/proc/self/fd/{fd}"):
+            return None
+        raise
+    tree_id, *_, flags, own, parent, received = _SUBVOL_INFO.unpack_from(raw)
+    return SubvolumeInfo(
+        uuid=_uuid_text(own),
+        parent_uuid=_uuid_text(parent),
+        received_uuid=_uuid_text(received),
+        read_only=bool(flags & _ROOT_READ_ONLY),
+        tree_id=tree_id,
+    )
+
+
+def _uuid_text(raw: bytes) -> str:
+    return str(uuid_module.UUID(bytes=raw)) if any(raw) else ""
+
+
+def snapshot_dir_mismatch(
+    directory: str | Path, base: str | Path | None = None, subvolume: str | None = None
+) -> str | None:
+    """Why ``directory``, where a volume's snapshots go, is not the place the
+    configuration means, or None. ``base`` is an absolute snapshot_dir as it is
+    configured, above ``directory``.
+
+    A mount point is there whether or not anything is mounted on it. A btrfs
+    snapshot only has to share a filesystem with its source, so snapshots
+    written to the bare directory succeed, on the wrong subvolume, and every
+    earlier snapshot appears to be gone: the next backup is a full one.
+
+    With ``subvolume``, the uuid given as ``snapshot_dir_subvolume``, ``base``
+    must be the root of that very subvolume. Being the root of SOME subvolume is
+    not enough: another one may be mounted there, and the mount point can be a
+    subvolume itself. Apart from that, the one thing that can be known is asked:
+    whether fstab mounts something at or above ``directory`` that is not mounted
+    now. That holds for a relative snapshot_dir too, and for the volume's own
+    directory below an absolute one: either can be a mount point.
+    """
+    if base is not None and subvolume:
+        problem = _wrong_subvolume(base, subvolume)
+        if problem is not None:
+            return problem
+    missing = _unmounted_fstab_mount_point(directory)
+    if missing is None or (
+        # What the uuid has settled: the right subvolume is there, however it
+        # came to be mounted.
+        base is not None and subvolume and Path(base).resolve().is_relative_to(missing)
+    ):
+        return None
+    return (
+        f"snapshot_dir {directory} is on {missing}, which /etc/fstab mounts and "
+        "which is not mounted now. Snapshots would be written to the directory "
+        f"underneath it. Mount it: mount {shlex.quote(missing)}"
+    )
+
+
+def _wrong_subvolume(base: str | Path, subvolume: str) -> str | None:
+    line = "snapshot_dir_subvolume = "
+    try:
+        info = subvolume_info(base)
+    except OSError as e:
+        return (
+            f"snapshot_dir {base} could not be checked against {line}"
+            f'"{subvolume}": {e.strerror or e}. Snapshots are only written '
+            "where the check passes."
+        )
+    if info is None:
+        return (
+            f"snapshot_dir {base} is a plain directory, not the subvolume "
+            f"{subvolume} that snapshot_dir_subvolume names. It is most likely "
+            f"not mounted: mount it (mount {shlex.quote(str(base))}, if it is "
+            "in /etc/fstab)."
+        )
+    if info.uuid != subvolume:
+        return (
+            f"snapshot_dir {base} is subvolume {info.uuid}, and the "
+            f"configuration expects {subvolume}. Another subvolume is mounted "
+            "there, or the right one is not mounted. Mount the right one; if "
+            "the subvolume was replaced on purpose, change the line to: "
+            f'{line}"{info.uuid}"'
+        )
+    return None
+
+
+#: The fstab types whose mount points are resolved. A snapshot_dir is on btrfs,
+#: and looking at a mount point of a network filesystem can hang.
+_RESOLVED_FSTAB_TYPES = frozenset({"btrfs", "auto", "none"})
+
+
+def _unmounted_fstab_mount_point(path: str | Path) -> str | None:
+    """The deepest fstab mount point at or above ``path`` with nothing mounted
+    on it, or None. An fstab that cannot be read names none."""
+    resolved = Path(path).resolve()
+    deepest: Path | None = None
+    try:
+        with open(FSTAB_FILE, encoding="utf-8", errors="surrogateescape") as handle:
+            for line in handle:
+                fields = line.split()
+                if len(fields) < 3 or fields[0].startswith("#"):
+                    continue
+                if not fields[1].startswith("/"):
+                    continue
+                point = Path(os.path.normpath(unescape_mount_field(fields[1])))
+                if fields[2] in _RESOLVED_FSTAB_TYPES:
+                    point = point.resolve()
+                if resolved == point or resolved.is_relative_to(point):
+                    if deepest is None or len(point.parts) > len(deepest.parts):
+                        deepest = point
+    except OSError as e:
+        logger.debug("Could not read %s: %s", FSTAB_FILE, e)
+        return None
+    if deepest is None:
+        return None
+    holder = mount_holding(resolved)
+    if holder is None or len(Path(holder[1]).parts) >= len(deepest.parts):
+        return None
+    return str(deepest)
 
 
 class SourceProbeError(Exception):
@@ -1041,18 +1230,24 @@ def backup_source_problems(path: str | Path, *, snapper: bool = False) -> list[s
     ]
 
 
-def snapshot_dir_problems(configured: str, source: str | Path) -> list[str]:
+def snapshot_dir_problems(
+    configured: str, source: str | Path, subvolume: str | None = None
+) -> list[str]:
     """Why ``run`` would refuse the ``snapshot_dir`` of the native volume at
     ``source``, in plain words.
 
     A relative snapshot_dir under the source is created by ``run`` below the
-    source and needs no check. An absolute one, or a relative one that climbs
-    out of the source, must be there already -- ``run`` refuses to create a
+    source; the one thing wrong with it can be an unmounted mount point. An
+    absolute one, or a relative one that climbs out of the source, must be
+    there already -- ``run`` refuses to create a
     base, since an absent base once put the snapshots on the root filesystem
     -- must be a directory this account can read, and must be on the same
     btrfs filesystem as the source, since ``btrfs subvolume snapshot`` cannot
-    cross filesystems. ``config validate`` and ``doctor`` did not ask, so a
-    config that fails either way passed both and failed at the first run.
+    cross filesystems, and must be the one the configuration means
+    (``snapshot_dir_mismatch``; ``subvolume`` is the volume's
+    ``snapshot_dir_subvolume``). ``config validate`` and ``doctor`` did not
+    ask, so a config that fails either way passed both and failed at the first
+    run.
 
     Asked after the source passed its own check, so its filesystem is known.
     Whether two mounts are one filesystem is decided from the mount table's
@@ -1066,7 +1261,8 @@ def snapshot_dir_problems(configured: str, source: str | Path) -> list[str]:
     else:
         full = (source / configured_path).resolve()
         if full == source.resolve() or full.is_relative_to(source.resolve()):
-            return []
+            mismatch = snapshot_dir_mismatch(full)
+            return [] if mismatch is None else [mismatch]
         base = full
     try:
         st = os.stat(base)
@@ -1085,6 +1281,12 @@ def snapshot_dir_problems(configured: str, source: str | Path) -> list[str]:
         return [f"snapshot_dir {base} cannot be checked: {e.strerror or e}."]
     if not stat_module.S_ISDIR(st.st_mode):
         return [f"snapshot_dir {base} is not a directory."]
+    if configured_path.is_absolute():
+        mismatch = snapshot_dir_mismatch(base / source.resolve().name, base, subvolume)
+    else:
+        mismatch = snapshot_dir_mismatch(base)
+    if mismatch is not None:
+        return [mismatch]
     holder = mount_holding(base)
     if holder is None or holder[2] != "btrfs":
         return [
@@ -1111,6 +1313,7 @@ def backup_volume_problems(
     snapper: bool = False,
     snapper_config_name: str | None = None,
     snapshot_dir: str | None = None,
+    snapshot_dir_subvolume: str | None = None,
 ) -> list[str]:
     """Why this volume cannot be backed up from here: the one question
     ``config validate`` and ``doctor`` ask, so the two can never disagree.
@@ -1130,7 +1333,7 @@ def backup_volume_problems(
 
         return snapper_config_problems(path, snapper_config_name or "auto")
     if snapshot_dir is not None:
-        return snapshot_dir_problems(snapshot_dir, path)
+        return snapshot_dir_problems(snapshot_dir, path, snapshot_dir_subvolume)
     return []
 
 
@@ -1287,7 +1490,13 @@ def rename_noreplace(src: str | Path, dst: str | Path) -> None:
 
 
 def atomic_write_bytes(
-    path: str | Path, data: bytes | str, *, mode: int = 0o600, fsync: bool = True
+    path: str | Path,
+    data: bytes | str,
+    *,
+    mode: int = 0o600,
+    fsync: bool = True,
+    suffix: str = ".tmp",
+    before_replace: Callable[[int], None] | None = None,
 ) -> None:
     """Crash-atomically replace ``path`` with ``data``.
 
@@ -1310,6 +1519,11 @@ def atomic_write_bytes(
     (the lock writer does, via its FileLock); the atomic replace still guarantees no
     torn file even if such a race occurs.
 
+    ``before_replace`` is given the descriptor of the complete temp just before the
+    rename: the place to set its owner and mode, which by path afterwards would be set
+    on whatever is at the path by then. An ``OSError`` from it leaves the target alone.
+    ``suffix`` names the temp where ``<name>.tmp`` could be somebody's own file.
+
     ``data`` may be ``str`` (encoded UTF-8) or ``bytes``. Raises ``OSError`` on any
     failure, after removing the temp; the target file is left untouched. Set
     ``fsync=False`` only where durability is not required (e.g. throwaway test dirs) --
@@ -1318,7 +1532,7 @@ def atomic_write_bytes(
     path = Path(path)
     if isinstance(data, str):
         data = data.encode("utf-8")
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_name(path.name + suffix)
     try:
         # Clear a leftover temp from a prior crash so the O_EXCL create below succeeds.
         with contextlib.suppress(OSError):
@@ -1333,6 +1547,8 @@ def atomic_write_bytes(
             f.flush()
             if fsync:
                 os.fsync(f.fileno())
+            if before_replace is not None:
+                before_replace(f.fileno())
         os.replace(str(tmp), str(path))
         # fsync the parent directory: the content fsync above does not guarantee the new
         # directory entry (the rename) survives a crash, and a lost rename would silently

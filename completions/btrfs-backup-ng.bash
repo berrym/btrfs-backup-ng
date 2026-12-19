@@ -7,7 +7,7 @@ _btrfs_backup_ng() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-    local commands="completions config doctor estimate install list manpages prune raw restore run snapper snapshot status transfer transfers uninstall verify"
+    local commands="completions config doctor estimate install list manpages migrate-history prune raw restore run snapper snapshot status transfer transfers uninstall verify"
     local global_opts="-h --help -v --verbose -q --quiet --debug --btrfs-debug -V --version -c --config"
 
     case "$prev" in
@@ -33,6 +33,8 @@ _btrfs_backup_ng() {
             COMPREPLY=($(compgen -W "hourly daily weekly" -- "$cur")); return ;;
         --prefix)
             COMPREPLY=($(compgen -f -- "$cur")); return ;;
+        --to)
+            COMPREPLY=($(compgen -f -- "$cur")); return ;;
         --encrypt)
             COMPREPLY=($(compgen -W "gpg openssl_enc" -- "$cur")); return ;;
         --gpg-recipient)
@@ -41,8 +43,6 @@ _btrfs_backup_ng() {
             COMPREPLY=($(compgen -f -- "$cur")); return ;;
         --compress)
             COMPREPLY=($(compgen -W "none bzip2 gzip lz4 lzo lzop pbzip2 pigz xz zstd" -- "$cur")); return ;;
-        --to)
-            COMPREPLY=($(compgen -f -- "$cur")); return ;;
         -t|--type)
             COMPREPLY=($(compgen -W "single pre post" -- "$cur")); return ;;
         -t|--target)
@@ -113,6 +113,8 @@ _btrfs_backup_ng() {
                 *)
                     COMPREPLY=($(compgen -W "install path -h --help $global_opts" -- "$cur")) ;;
             esac ;;
+        migrate-history)
+            COMPREPLY=($(compgen -W "-h --help --to --remove-originals --update-config --dry-run $global_opts" -- "$cur")) ;;
         prune)
             COMPREPLY=($(compgen -W "-h --help --dry-run -y --yes --force $global_opts" -- "$cur")) ;;
         raw)

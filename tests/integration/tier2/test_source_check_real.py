@@ -55,6 +55,7 @@ def _doctor(source: Path, snapper: bool = False, snapshot_dir: Path | None = Non
     volume.is_snapper_source.return_value = snapper
     volume.snapper = MagicMock(config_name="home") if snapper else None
     volume.snapshot_dir = str(snapshot_dir) if snapshot_dir else ".snapshots"
+    volume.snapshot_dir_subvolume = None
     config = MagicMock()
     config.get_enabled_volumes.return_value = [volume]
     return Doctor(config=config)._check_volume_paths()

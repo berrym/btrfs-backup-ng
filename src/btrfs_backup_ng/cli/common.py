@@ -704,7 +704,9 @@ def thread_raw_compression(kwargs: dict, target, override: str | None = None) ->
     kwargs["compress"] = override or getattr(target, "compress", None)
 
 
-def resolve_snapshot_dir(configured: str, source_path: Path) -> Path:
+def resolve_snapshot_dir(
+    configured: str, source_path: Path, *, subvolume: str | None = None
+) -> Path:
     """Return the directory snapshots are stored in, refusing an absent base.
 
     ``snapshot_dir`` may be relative to the source (the ``.snapshots`` default)
@@ -721,10 +723,20 @@ def resolve_snapshot_dir(configured: str, source_path: Path) -> Path:
     still created, which keeps first use working on a mounted disk. A relative
     snapshot_dir is unaffected: it resolves under the source, which the endpoint
     has already established is there.
+
+    A mount point with nothing mounted on it exists, and passes that. So the
+    directory, relative or absolute, must also be the place the configuration
+    means (``__util__.snapshot_dir_mismatch``). ``subvolume`` is the volume's
+    ``snapshot_dir_subvolume``; every caller passes it, the readers too, since
+    the snapshots of an unmounted subvolume read as gone.
     """
     configured_path = Path(configured)
     if not configured_path.is_absolute():
-        return (source_path / configured_path).resolve()
+        full = (source_path / configured_path).resolve()
+        problem = __util__.snapshot_dir_mismatch(full)
+        if problem is not None:
+            raise __util__.AbortError(f"{problem} Nothing was created.")
+        return full
 
     if not configured_path.is_dir():
         # The one diagnosis every missing backup location gets, plus the
@@ -736,10 +748,16 @@ def resolve_snapshot_dir(configured: str, source_path: Path) -> Path:
             + " Snapshots would otherwise be written to the filesystem holding "
             "the source."
         )
-    return (configured_path / source_path.name).resolve()
+    full = (configured_path / source_path.name).resolve()
+    problem = __util__.snapshot_dir_mismatch(full, configured_path, subvolume)
+    if problem is not None:
+        raise __util__.AbortError(f"{problem} Nothing was created.")
+    return full
 
 
-def create_snapshot_dir(configured: str, source_path: Path) -> Path:
+def create_snapshot_dir(
+    configured: str, source_path: Path, *, subvolume: str | None = None
+) -> Path:
     """Resolve the snapshot directory and create what may be created below it.
 
     The commands that WRITE snapshots (run, snapshot) go through this; the ones
@@ -759,7 +777,7 @@ def create_snapshot_dir(configured: str, source_path: Path) -> Path:
         raise __util__.AbortError(
             __util__.missing_backup_location_message("Source volume", source_path)
         )
-    full = resolve_snapshot_dir(configured, source_path)
+    full = resolve_snapshot_dir(configured, source_path, subvolume=subvolume)
     configured_path = Path(configured)
     if configured_path.is_absolute():
         # resolve_snapshot_dir has established the base; the per-source

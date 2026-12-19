@@ -831,13 +831,13 @@ def execute_prune(args: argparse.Namespace) -> int:
                 # this command reads exactly the directory run/snapshot write. A
                 # missing absolute base is refused there with the mount diagnosis
                 # instead of the generic warning below.
-                try:
-                    full_snapshot_dir = resolve_snapshot_dir(
-                        volume.snapshot_dir, source_path
-                    )
-                except __util__.AbortError as e:
-                    logger.warning("  %s", e)
-                    continue
+                # A refusal fails the source only, below: the targets have
+                # nothing to do with it and are still pruned.
+                full_snapshot_dir = resolve_snapshot_dir(
+                    volume.snapshot_dir,
+                    source_path,
+                    subvolume=volume.snapshot_dir_subvolume,
+                )
 
                 if not full_snapshot_dir.exists():
                     # Skip the SOURCE only. `continue` here skipped this

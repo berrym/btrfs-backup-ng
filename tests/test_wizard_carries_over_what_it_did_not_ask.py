@@ -23,6 +23,7 @@ These tests drive the real wizards with the prompts answered.
 from __future__ import annotations
 
 import dataclasses
+import os
 import tomllib
 import types
 from pathlib import Path
@@ -37,6 +38,7 @@ from btrfs_backup_ng.cli.config_cmd import (
     _show_config_diff_summary,
     carry_over_existing,
 )
+from btrfs_backup_ng.__util__ import SubvolumeInfo
 from btrfs_backup_ng.config import loader
 from btrfs_backup_ng.config.loader import load_config
 from btrfs_backup_ng.detection import (
@@ -49,12 +51,14 @@ from btrfs_backup_ng.detection import (
 
 SSH = "ssh://backup@nas:/backups/home"
 RAW_SSH = "raw+ssh://backup@nas:/raw/home"
+SNAPS_UUID = "8ed242d9-c759-8e43-8ff2-166731697e63"
 
 #: Every key the loader knows, set to a non-default value. A key added to the
 #: loader fails test_every_loader_key_is_exercised until it is here.
 EVERY_KEY = f"""
 [global]
-snapshot_dir = ".snaps"
+snapshot_dir = "/snaps"
+snapshot_dir_subvolume = "8ed242d9-c759-8e43-8ff2-166731697e63"
 timestamp_format = "%Y-%m-%dT%H%M%S"
 incremental = false
 log_file = "/var/log/bbng.log"
@@ -143,6 +147,8 @@ gpg_keyring = "/root/.gnupg/backup.kbx"
 [[volumes]]
 path = "/"
 source = "snapper"
+snapshot_dir = "/snaps-root"
+snapshot_dir_subvolume = "67b2016a-be86-f84b-b9e8-eb3927936ab9"
 
 [volumes.snapper]
 config_name = "root"
@@ -290,11 +296,15 @@ class TestTheDetectionWizard:
         cfg = types.SimpleNamespace(name="root", subvolume="/", path="/")
         return [cfg], {"/": cfg}
 
-    def _run(self, tmp_path, monkeypatch, responder: Responder, existing: str):
+    def _run(
+        self, tmp_path, monkeypatch, responder: Responder, existing: str, found=True
+    ):
         path = tmp_path / "config.toml"
         path.write_text(existing)
         responder.install(monkeypatch)
-        monkeypatch.setattr(config_cmd, "find_config_file", lambda *_: str(path))
+        monkeypatch.setattr(
+            config_cmd, "find_config_file", lambda *_: str(path) if found else None
+        )
         monkeypatch.setattr(config_cmd, "find_btrbk_config", lambda: None)
         monkeypatch.setattr(config_cmd, "prompt_selection", lambda **k: [0, 1])
         monkeypatch.setattr(config_cmd, "prompt_snapshot_prefix", lambda d: d)
@@ -356,6 +366,32 @@ class TestTheDetectionWizard:
         )
         assert diffs == [], diffs
 
+    @pytest.mark.parametrize("new", [True, False])
+    def test_where_to_keep_snapshots_is_asked_of_a_new_setup_only(
+        self, tmp_path, monkeypatch, new
+    ):
+        asked = []
+        real = config_cmd._prompt_snapshot_dir
+        monkeypatch.setattr(
+            config_cmd,
+            "_prompt_snapshot_dir",
+            lambda data, volumes: asked.append(volumes) or real(data, volumes),
+        )
+        responder = Responder(
+            Target_path=["/backup/home", "", "/mnt/backup/root", ""],
+            What_would_you_like="save",
+            Save_configuration_to=str(tmp_path / "config.toml"),
+            Save_to=str(tmp_path / "config.toml"),
+            Overwrite=True,
+        )
+        if new:
+            # Saved over another file, the answer wins: it was a question.
+            responder.answers["Snapshot directory"] = ".asked"
+        path = self._run(tmp_path, monkeypatch, responder, EVERY_KEY, found=not new)
+        assert asked == ([["/home", "/"]] if new else [])
+        g = tomllib.loads(path.read_text())["global"]
+        assert g["snapshot_dir"] == (".asked" if new else "/snaps")
+
     def test_accepting_global_settings_replaces_only_what_was_asked(
         self, tmp_path, monkeypatch
     ):
@@ -378,7 +414,7 @@ class TestTheDetectionWizard:
         assert g.retention.min == "9d" and g.retention.daily == 7
         assert g.notifications.email.enabled is False
         # Not asked in the detection wizard: kept.
-        assert g.snapshot_dir == ".snaps"
+        assert (g.snapshot_dir, g.snapshot_dir_subvolume) == ("/snaps", SNAPS_UUID)
         assert g.timestamp_format == "%Y-%m-%dT%H%M%S"
         assert g.incremental is False
         assert g.parallel_volumes == 8
@@ -412,9 +448,107 @@ class TestTheInitWizard:
         assert config_cmd._init_config(ns) == 0
         return path
 
+    @pytest.fixture(autouse=True)
+    def _snaps_is_a_subvolume(self, monkeypatch):
+        info = SubvolumeInfo(
+            uuid=SNAPS_UUID, parent_uuid="", received_uuid="", read_only=False
+        )
+        monkeypatch.setattr(
+            config_cmd, "subvolume_info", lambda p: info if p == "/snaps" else None
+        )
+
+    def test_a_new_snapshot_dir_takes_the_old_uuid_with_it(self, tmp_path, monkeypatch):
+        """Kept beside another directory it would refuse every run."""
+        responder = self._answers(tmp_path, Snapshot_directory=".here")
+        path = self._run(tmp_path, monkeypatch, responder, EVERY_KEY)
+        g = _load(tmp_path, "after.toml", path.read_text()).global_config
+        assert (g.snapshot_dir, g.snapshot_dir_subvolume) == (".here", None)
+
+    @pytest.mark.parametrize("to", [".here", "/other"])
+    def test_a_volume_that_named_only_the_uuid_lets_go_of_it(
+        self, tmp_path, monkeypatch, to
+    ):
+        """It was the uuid of the global directory, which is another one now."""
+        existing = EVERY_KEY.replace(
+            'path = "/home"\nsnapshot_prefix = "home2-"',
+            f'path = "/home"\nsnapshot_prefix = "home2-"\n'
+            f'snapshot_dir_subvolume = "{SNAPS_UUID}"',
+        )
+        other = SubvolumeInfo("11111111-2222-3333-4444-555555555555", "", "", False)
+        monkeypatch.setattr(config_cmd, "subvolume_info", lambda p: other)
+        monkeypatch.setattr(config_cmd, "_snapshot_dir_conflict", lambda c, v: None)
+        responder = self._answers(tmp_path, Snapshot_directory=to)
+        path = self._run(tmp_path, monkeypatch, responder, existing)
+        after = _load(tmp_path, "after.toml", path.read_text())
+        assert (
+            "snapshot_dir_subvolume"
+            not in tomllib.loads(path.read_text())["volumes"][2]
+        )
+        assert after.volumes[0].targets[1].ssh_port == 2222, "the rest is carried"
+        (report,) = self.reports
+        assert any("global snapshot_dir changed" in line for line in report.replaced)
+
+    @pytest.mark.parametrize(
+        "chosen, volumes, why",
+        [
+            ("/", [], "root of the system"),
+            ("{tmp}/home", ["{tmp}/home"], "the volume"),
+            ("{tmp}/home/s", ["{tmp}/home"], "inside the volume"),
+            ("{tmp}/other", ["{tmp}/home"], "not on the same filesystem"),
+            ("{tmp}/beside", ["{tmp}/home", "/"], None),
+            ("{tmp}/beside", ["/not/there"], None),
+        ],
+    )
+    def test_which_subvolumes_keep_snapshots_apart(
+        self, tmp_path, monkeypatch, chosen, volumes, why
+    ):
+        for name in ("home/s", "other", "beside"):
+            (tmp_path / name).mkdir(parents=True)
+        monkeypatch.setattr(
+            config_cmd,
+            "mount_holding",
+            lambda p: ("B" if "other" in str(p) else "A", "/", "btrfs"),
+        )
+        said = config_cmd._snapshot_dir_conflict(
+            chosen.format(tmp=tmp_path), [v.format(tmp=tmp_path) for v in volumes]
+        )
+        assert said is None if why is None else why in str(said)
+
+    def test_a_volume_named_after_it_can_still_rule_it_out(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        conflicts = {"/snaps": "it is inside the volume /home"}
+        monkeypatch.setattr(
+            config_cmd,
+            "_snapshot_dir_conflict",
+            lambda chosen, volumes: conflicts.get(chosen) if volumes else None,
+        )
+        responder = self._answers(tmp_path, Snapshot_directory=["/snaps", ".here"])
+        path = self._run(tmp_path, monkeypatch, responder, EVERY_KEY)
+        g = tomllib.loads(path.read_text())["global"]
+        assert g["snapshot_dir"] == ".here" and "snapshot_dir_subvolume" not in g
+        assert "inside the volume /home" in " ".join(capsys.readouterr().out.split())
+
+    def test_a_place_that_is_no_subvolume_is_asked_about_again(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        plain = str(tmp_path / "plain")
+        os.mkdir(plain)
+        responder = self._answers(
+            tmp_path,
+            Snapshot_directory=["/absent", plain, plain],
+            Use_this_plain_directory=[False, True],
+        )
+        path = self._run(tmp_path, monkeypatch, responder, EVERY_KEY)
+        g = _load(tmp_path, "after.toml", path.read_text()).global_config
+        assert (g.snapshot_dir, g.snapshot_dir_subvolume) == (plain, None)
+        said = " ".join(capsys.readouterr().out.split())
+        assert "btrfs subvolume create /absent" in said
+        assert "outside the volumes" in said
+
     def _answers(self, tmp_path, **extra):
         answers = dict(
-            Snapshot_directory_name=".snaps",
+            Snapshot_directory="/snaps",
             Timestamp_format="%Y-%m-%dT%H%M%S",
             Use_incremental=False,
             Log_file_path="/var/log/bbng.log",
@@ -589,7 +723,7 @@ class TestCarryOverDirectly:
         asked.target(0, 0, "path")
         merged, report = carry_over_existing(new, EVERY_KEY, asked)
         g = tomllib.loads(merged)["global"]
-        assert g["snapshot_dir"] == ".snaps"
+        assert g["snapshot_dir"] == "/snaps"
         assert g["timestamp_format"] == "%Y-%m-%dT%H%M%S"
         assert g["parallel_volumes"] == 8
         assert g["retention"] == {

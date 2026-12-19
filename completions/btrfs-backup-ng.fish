@@ -33,6 +33,7 @@ complete -c btrfs-backup-ng -n '__fish_btrfs_backup_ng_no_subcommand' -a estimat
 complete -c btrfs-backup-ng -n '__fish_btrfs_backup_ng_no_subcommand' -a install -d 'install'
 complete -c btrfs-backup-ng -n '__fish_btrfs_backup_ng_no_subcommand' -a list -d 'list'
 complete -c btrfs-backup-ng -n '__fish_btrfs_backup_ng_no_subcommand' -a manpages -d 'manpages'
+complete -c btrfs-backup-ng -n '__fish_btrfs_backup_ng_no_subcommand' -a migrate-history -d 'migrate-history'
 complete -c btrfs-backup-ng -n '__fish_btrfs_backup_ng_no_subcommand' -a prune -d 'prune'
 complete -c btrfs-backup-ng -n '__fish_btrfs_backup_ng_no_subcommand' -a raw -d 'raw'
 complete -c btrfs-backup-ng -n '__fish_btrfs_backup_ng_no_subcommand' -a restore -d 'restore'
@@ -114,6 +115,12 @@ complete -c btrfs-backup-ng -n '__fish_btrfs_backup_ng_using_subcommand manpages
 complete -c btrfs-backup-ng -n '__fish_btrfs_backup_ng_using_subcommand manpages install' -l prefix -d 'Install to PREFIX/share/man/man1' -r -F
 complete -c btrfs-backup-ng -n '__fish_btrfs_backup_ng_using_command manpages' -a path -d 'path'
 complete -c btrfs-backup-ng -n '__fish_btrfs_backup_ng_using_subcommand manpages path' -s h -l help -d 'show this help message and exit'
+
+complete -c btrfs-backup-ng -n '__fish_btrfs_backup_ng_using_command migrate-history' -s h -l help -d 'show this help message and exit'
+complete -c btrfs-backup-ng -n '__fish_btrfs_backup_ng_using_command migrate-history' -l to -d 'Copy the snapshots to DIR, a btrfs subvolume outside the volume on the same filesystem; they go to DIR/<volume name>' -r -F
+complete -c btrfs-backup-ng -n '__fish_btrfs_backup_ng_using_command migrate-history' -l remove-originals -d 'Delete the originals; refused unless the configuration names the new place and every original has a verified copy there'
+complete -c btrfs-backup-ng -n '__fish_btrfs_backup_ng_using_command migrate-history' -l update-config -d 'With --to: write snapshot_dir and snapshot_dir_subvolume into the configuration file instead of printing them'
+complete -c btrfs-backup-ng -n '__fish_btrfs_backup_ng_using_command migrate-history' -l dry-run -d 'Show what would be done without making changes'
 
 complete -c btrfs-backup-ng -n '__fish_btrfs_backup_ng_using_command prune' -s h -l help -d 'show this help message and exit'
 complete -c btrfs-backup-ng -n '__fish_btrfs_backup_ng_using_command prune' -l dry-run -d 'Show what would be deleted without making changes'

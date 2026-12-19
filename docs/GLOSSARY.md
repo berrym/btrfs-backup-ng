@@ -25,7 +25,7 @@ produces today. The entries use three layers:
 [destination id](#lock-id-and-destination-id) · [directory store](#directory-store)
 · [elevation](#elevation) · [evidence](#holder-record) · [guard](#guard) ·
 [heartbeat](#heartbeat) · [holder](#holder) · [holder record](#holder-record) ·
-[holders directory](#holder-record) · [incremental](#incremental-and-parent) ·
+[history record](#history-record) · [holders directory](#holder-record) · [incremental](#incremental-and-parent) ·
 [lease](#lease) · [ledger](#lock-file) · [lifecycle](#lifecycle-and-the-exit-drain)
 · [live](#stale-and-dead) · [lock](#lock) · [lock file](#lock-file) ·
 [lock id](#lock-id-and-destination-id) · [marker](#run-marker) ·
@@ -72,6 +72,21 @@ URI, is the name under which it pins snapshots on the source.
 **Code.** `btrfs_backup_ng.endpoint.common:Endpoint`,
 `btrfs_backup_ng.endpoint:choose_endpoint`,
 `btrfs_backup_ng.core.target:parse_target`.
+
+### History record
+
+**Plain.** A note, kept beside snapshots that were moved to another directory,
+of where each of them came from.
+
+**Technical.** `.btrfs-backup-ng.history.json` in a snapshot directory, written
+by `migrate-history`. For each copy, by uuid, it holds the uuids of the
+originals it replaces and the `parent_uuid` of the first. Parent selection lays
+it over the links btrfs lists. An entry counts only while its copy is in that
+listing. It is a hint: without it a backup is larger, and correct. Nothing is
+deleted on its word; what `--remove-originals` may delete is recorded apart, in
+a directory only root can open.
+
+**Code.** `btrfs_backup_ng.core.lineage:HistoryRecord`.
 
 ### Incremental and parent
 
@@ -362,7 +377,7 @@ From `src/btrfs_backup_ng/endpoint/common.py`:
 
 ```python
         guard = str(self._get_lock_file_path()) + ".guard"
-        with FileLock(guard):
+        with FileLock(guard, timeout=timeout):
             lock_dict = self._read_locks()
 ```
 

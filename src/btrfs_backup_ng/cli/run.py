@@ -439,6 +439,12 @@ def _dry_run(config: Config) -> int:
             print("  Source: native")
             print(f"  Snapshot prefix: {volume.snapshot_prefix}")
             print(f"  Snapshot dir: {volume.snapshot_dir}")
+            for problem in __util__.snapshot_dir_problems(
+                volume.snapshot_dir,
+                Path(volume.path).resolve(),
+                volume.snapshot_dir_subvolume,
+            ):
+                print(f"  Snapshot dir: WOULD BE REFUSED -- {problem}")
 
             # The source policy, not the volume's: reporting the volume policy
             # described an endpoint that is not pruned under it, and called a
@@ -541,7 +547,9 @@ def _backup_volume(
         # Set up snapshot directory. The source and an absolute snapshot_dir
         # must already exist; only what lies below them is created. See
         # create_snapshot_dir.
-        full_snapshot_dir = create_snapshot_dir(volume.snapshot_dir, source_path)
+        full_snapshot_dir = create_snapshot_dir(
+            volume.snapshot_dir, source_path, subvolume=volume.snapshot_dir_subvolume
+        )
 
         source_kwargs = dict(endpoint_kwargs)
         source_kwargs["path"] = full_snapshot_dir

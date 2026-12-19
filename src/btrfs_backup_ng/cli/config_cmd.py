@@ -3,15 +3,23 @@
 import argparse
 import logging
 import os
+import shlex
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
 
+from rich.markup import escape
+
 from ..__logger__ import create_logger
 from ..config import ConfigError, find_config_file, load_config
 from .. import __util__
-from ..__util__ import toml_str
+from ..__util__ import (
+    filesystem_identity,
+    mount_holding,
+    subvolume_info,
+    toml_str,
+)
 from ..config.loader import generate_example_config, get_default_config_path
 from .common import _MEMORY_BACKED_FILESYSTEMS, get_log_level
 from .wizard_utils import (
@@ -315,6 +323,11 @@ def _generate_config_from_wizard(config_data: dict[str, Any]) -> str:
         f"incremental = {str(config_data['incremental']).lower()}",
     ]
 
+    if config_data.get("snapshot_dir_subvolume"):
+        lines.append(
+            f"snapshot_dir_subvolume = {_toml_str(config_data['snapshot_dir_subvolume'])}"
+        )
+
     if config_data.get("log_file"):
         lines.append(f"log_file = {_toml_str(config_data['log_file'])}")
 
@@ -484,6 +497,8 @@ def _generate_config_from_wizard(config_data: dict[str, Any]) -> str:
 _WIZARD_GLOBAL_KEYS = frozenset(
     {
         "snapshot_dir",
+        # Asked with it: a uuid kept beside a new directory names the old one.
+        "snapshot_dir_subvolume",
         "timestamp_format",
         "incremental",
         "log_file",
@@ -789,6 +804,19 @@ def carry_over_existing(
             f"volume {vpath}: ",
             report,
         )
+        if (
+            "snapshot_dir" not in volume
+            and "snapshot_dir_subvolume" in volume
+            and old.get("global", {}).get("snapshot_dir")
+            != new_global.get("snapshot_dir")
+        ):
+            # It said which subvolume the global directory is, and that is
+            # another directory now.
+            uuid = volume.pop("snapshot_dir_subvolume")
+            line = f"volume {vpath}: snapshot_dir_subvolume = {uuid}"
+            if line in report.kept:
+                report.kept.remove(line)
+            report.replaced.append(f"{line} (removed: the global snapshot_dir changed)")
         new_targets = volume.get("targets", [])
         target_index = {id(t): i for i, t in enumerate(new_targets)}
         for old_target, target in _match_by_path(
@@ -972,6 +1000,85 @@ def _ask_target(
     return True
 
 
+def _snapshot_dir_conflict(chosen: str, volumes: list[str]) -> str | None:
+    """Why the subvolume ``chosen`` cannot keep the snapshots of ``volumes``
+    apart from them, or None. Only said of what is there to be looked at."""
+    place = os.path.realpath(chosen)
+    if place == "/":
+        return "it is the root of the system, not a place of its own"
+    held = mount_holding(place)
+    for volume in volumes:
+        at = os.path.realpath(volume)
+        if place == at:
+            return f"it is the volume {volume} itself"
+        if at != "/" and place.startswith(at + "/"):
+            return f"it is inside the volume {volume}"
+        theirs = mount_holding(at)
+        if (
+            held
+            and theirs
+            and os.path.isdir(at)
+            and filesystem_identity(held[0]) != filesystem_identity(theirs[0])
+        ):
+            return f"it is not on the same filesystem as {volume}"
+    return None
+
+
+def _prompt_snapshot_dir(config_data: dict[str, Any], volumes: list[str]) -> None:
+    """Ask where snapshots are kept, suggesting a subvolume outside the volumes.
+
+    A path that is such a subvolume is written down with its uuid, so that a
+    run can tell it from the bare mount point and from any other subvolume. One
+    that is not is asked about again, with how to make it: the wizard creates
+    no backup location, and no command would accept it later. ``volumes`` are
+    the ones known so far.
+    """
+    console.print(
+        "Snapshots kept inside a volume (.snapshots) go wherever the volume goes: "
+        "replace it with a restored one and its history leaves with it.\n"
+        "Recommended: a btrfs subvolume outside the volumes, on the same "
+        "filesystem, given by its absolute path (e.g. /snapshots)."
+    )
+    while True:
+        chosen = prompt("Snapshot directory", ".snapshots")
+        config_data["snapshot_dir"] = chosen
+        config_data["snapshot_dir_subvolume"] = None
+        if not os.path.isabs(chosen):
+            return
+        try:
+            info = subvolume_info(chosen)
+            problem = None if info else "is not a btrfs subvolume"
+        except FileNotFoundError:
+            info, problem = None, "does not exist"
+        except OSError as e:
+            info, problem = None, f"cannot be checked: {e.strerror or e}"
+        if info is not None:
+            conflict = _snapshot_dir_conflict(chosen, volumes)
+            if conflict is None:
+                config_data["snapshot_dir_subvolume"] = info.uuid
+                return
+            problem = f"will not do: {conflict}"
+        console.print(f"[yellow]{escape(chosen)} {escape(str(problem))}.[/yellow]")
+        if info is not None:
+            continue
+        if not os.path.isdir(chosen):
+            console.print(
+                "If it is a subvolume that is mounted separately, mount it first. "
+                "To make one:\n"
+                f"  btrfs subvolume create {escape(shlex.quote(chosen))}"
+            )
+            continue
+        console.print(
+            "If a subvolume should be mounted there, mount it first. Otherwise "
+            "name another path."
+        )
+        if prompt_bool(
+            "Use this plain directory anyway, without a check that it is mounted?",
+            False,
+        ):
+            return
+
+
 def _run_interactive_wizard() -> WizardConfig:
     """Run interactive configuration wizard; return the configuration and
     what was asked."""
@@ -987,7 +1094,7 @@ def _run_interactive_wizard() -> WizardConfig:
     # Global settings
     display_section_header("Global Settings")
 
-    config_data["snapshot_dir"] = prompt("Snapshot directory name", ".snapshots")
+    _prompt_snapshot_dir(config_data, [])
 
     config_data["timestamp_format"] = prompt("Timestamp format", "%Y%m%d-%H%M%S")
 
@@ -1001,7 +1108,12 @@ def _run_interactive_wizard() -> WizardConfig:
         "Transaction log path (leave empty to disable)", ""
     )
     asked.global_key(
-        "snapshot_dir", "timestamp_format", "incremental", "log_file", "transaction_log"
+        "snapshot_dir",
+        "snapshot_dir_subvolume",
+        "timestamp_format",
+        "incremental",
+        "log_file",
+        "transaction_log",
     )
 
     # Parallelism
@@ -1055,6 +1167,16 @@ def _run_interactive_wizard() -> WizardConfig:
                 console.print("  [yellow]At least one volume is required.[/yellow]")
                 continue
             break
+
+        if config_data["snapshot_dir_subvolume"]:
+            paths = [*(v["path"] for v in volumes), volume_path]
+            conflict = _snapshot_dir_conflict(config_data["snapshot_dir"], paths)
+            if conflict is not None:
+                console.print(
+                    f"  [yellow]{escape(config_data['snapshot_dir'])} cannot keep "
+                    f"its snapshots: {escape(conflict)}.[/yellow]"
+                )
+                _prompt_snapshot_dir(config_data, paths)
 
         # Generate default prefix from path (with trailing dash for readable snapshot names)
         default_prefix = (Path(volume_path).name or "root") + "-"
@@ -1151,6 +1273,7 @@ def _volume_readiness_problems(volume: Any) -> list[str]:
             snapper=volume.is_snapper_source(),
             snapper_config_name=volume.snapper.config_name if volume.snapper else None,
             snapshot_dir=volume.snapshot_dir,
+            snapshot_dir_subvolume=volume.snapshot_dir_subvolume,
         )
     except __util__.SourceProbeError as e:
         # A probe failure is not a verdict. Only that is caught: anything else
@@ -2138,6 +2261,12 @@ def _run_detection_wizard(result) -> int:
     # the defaults in config_data are placeholders for a new file, and an
     # existing file keeps its own values for every one of them.
     display_section_header("Global Settings")
+
+    if find_config_file(None) is None:
+        # A new setup. One that exists keeps what it has, and is moved with
+        # migrate-history, not by a changed setting.
+        _prompt_snapshot_dir(config_data, [v["path"] for v in config_data["volumes"]])
+        asked.global_key("snapshot_dir", "snapshot_dir_subvolume")
 
     if prompt_bool("Configure global settings (retention, notifications)?", False):
         # Retention

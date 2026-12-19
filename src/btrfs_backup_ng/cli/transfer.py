@@ -91,6 +91,13 @@ def execute_transfer(args: argparse.Namespace) -> int:
         print("")
         for volume in volumes:
             print(f"Volume: {volume.path}")
+            if not volume.is_snapper_source():
+                for problem in __util__.snapshot_dir_problems(
+                    volume.snapshot_dir,
+                    Path(volume.path).resolve(),
+                    volume.snapshot_dir_subvolume,
+                ):
+                    print(f"  WOULD BE REFUSED -- {problem}")
             if volume.targets:
                 print("  Would transfer to:")
                 for target in volume.targets:
@@ -141,13 +148,13 @@ def execute_transfer(args: argparse.Namespace) -> int:
             # this command reads exactly the directory run/snapshot write. A
             # missing absolute base is refused there with the mount diagnosis
             # instead of the generic warning below.
-            try:
-                full_snapshot_dir = resolve_snapshot_dir(
-                    volume.snapshot_dir, source_path
-                )
-            except __util__.AbortError as e:
-                logger.warning("  %s", e)
-                continue
+            # A refusal is this volume's failure, reported below: nothing of it
+            # was transferred.
+            full_snapshot_dir = resolve_snapshot_dir(
+                volume.snapshot_dir,
+                source_path,
+                subvolume=volume.snapshot_dir_subvolume,
+            )
 
             if not full_snapshot_dir.exists():
                 logger.warning(

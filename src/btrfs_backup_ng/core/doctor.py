@@ -670,6 +670,7 @@ class Doctor:
                     snapper_source.config_name if snapper_source else None
                 ),
                 snapshot_dir=volume.snapshot_dir,
+                snapshot_dir_subvolume=volume.snapshot_dir_subvolume,
             )
             for problem in problems:
                 findings.append(
@@ -1314,7 +1315,9 @@ class Doctor:
                 continue
             try:
                 snapshot_dir = resolve_snapshot_dir(
-                    volume.snapshot_dir, Path(volume.path)
+                    volume.snapshot_dir,
+                    Path(volume.path),
+                    subvolume=volume.snapshot_dir_subvolume,
                 )
             except AbortError as e:
                 # An absolute snapshot_dir whose base is not there. The volume

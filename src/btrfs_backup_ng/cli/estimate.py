@@ -146,7 +146,9 @@ def _estimate_from_config(args: argparse.Namespace, volume_path: str) -> int:
     # reported snapshot_count 0 and 0 bytes.
     source_path = Path(volume.path).resolve()
     try:
-        snapshot_dir = resolve_snapshot_dir(volume.snapshot_dir, source_path)
+        snapshot_dir = resolve_snapshot_dir(
+            volume.snapshot_dir, source_path, subvolume=volume.snapshot_dir_subvolume
+        )
     except __util__.AbortError as e:
         logger.error("%s", e)
         return 1

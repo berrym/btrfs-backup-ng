@@ -75,6 +75,7 @@ def _doctor_with_lock_file(
     volume = MagicMock()
     volume.path = str(source)
     volume.snapshot_dir = setting
+    volume.snapshot_dir_subvolume = None
     volume.targets = list(targets)
     config = MagicMock()
     config.get_enabled_volumes.return_value = [volume]

@@ -985,9 +985,14 @@ class Endpoint:
         except Exception as e:  # noqa: BLE001 - best-effort, never fatal
             logger.debug("Could not list the subvolumes at %s: %s", path, e)
             return {}
-        return self._parents_from_listing(
+        parents = self._parents_from_listing(
             path, result.returncode, result.stdout, result.stderr
         )
+        # Snapshots that `migrate-history` copied into this directory carry
+        # links to the copying, not to where they were taken from.
+        from ..core.lineage import HistoryRecord
+
+        return HistoryRecord.load(Path(path).parent).apply(parents)
 
     @staticmethod
     def _parents_from_listing(
@@ -1408,9 +1413,11 @@ class Endpoint:
         self,
         name: str,
         change: Callable[[Dict[str, List[Any]]], Dict[str, List[Any]]],
+        timeout: float = -1,
     ) -> Dict[str, List[Any]]:
         """Apply ``change`` to snapshot ``name``'s entry in the lock file and
-        return the entry as the file now holds it.
+        return the entry as the file now holds it. ``timeout`` limits the wait
+        for the guard, in seconds; ``filelock.Timeout`` is raised after it.
 
         Under the guard file, so that threads and processes writing the same
         file cannot lose each other's changes, the file is read, ``change`` is
@@ -1422,7 +1429,7 @@ class Endpoint:
         nobody could read.
         """
         guard = str(self._get_lock_file_path()) + ".guard"
-        with FileLock(guard):
+        with FileLock(guard, timeout=timeout):
             lock_dict = self._read_locks()
             old: Dict[str, List[Any]] = lock_dict.get(name) or {}
             new = change({key: list(ids) for key, ids in old.items()})

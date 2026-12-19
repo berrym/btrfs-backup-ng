@@ -252,6 +252,7 @@ class TestTheNativePathStillSkipsAnOptionalTarget:
             path="/home",
             snapshot_prefix="home-",
             snapshot_dir=".snapshots",
+            snapshot_dir_subvolume=None,
             targets=[_target("/mnt/always"), _target(AWAY, optional=True)],
             is_snapper_source=lambda: False,
         )
@@ -262,6 +263,7 @@ class TestTheNativePathStillSkipsAnOptionalTarget:
                 incremental=True,
                 timestamp_format=None,
                 snapshot_dir=".snapshots",
+                snapshot_dir_subvolume=None,
             ),
             get_target_retention=lambda *a: None,
         )

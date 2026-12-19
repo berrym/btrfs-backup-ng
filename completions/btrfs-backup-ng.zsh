@@ -32,6 +32,7 @@ _btrfs_backup_ng() {
                 'install'
                 'list'
                 'manpages'
+                'migrate-history'
                 'prune'
                 'raw'
                 'restore'
@@ -230,6 +231,16 @@ _btrfs_backup_ng() {
                                 ;;
                         esac
                     fi
+                    ;;
+                migrate-history)
+                    _arguments \
+                        '-h[show this help message and exit]' \
+                        '--help[show this help message and exit]' \
+                        '--to[Copy the snapshots to DIR, a btrfs subvolume outside the volume on the same filesystem; they go to DIR/<volume name>]:file:_files' \
+                        '--remove-originals[Delete the originals; refused unless the configuration names the new place and every original has a verified copy there]' \
+                        '--update-config[With --to: write snapshot_dir and snapshot_dir_subvolume into the configuration file instead of printing them]' \
+                        '--dry-run[Show what would be done without making changes]' \
+                        '*:: :->rest'
                     ;;
                 prune)
                     _arguments \
