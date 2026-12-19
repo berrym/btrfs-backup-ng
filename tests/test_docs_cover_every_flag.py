@@ -75,6 +75,21 @@ def test_every_flag_appears_in_the_man_page(command, node):
     )
 
 
+def test_every_root_flag_appears_in_the_main_man_page():
+    """Global flags live on the root parser, not beneath any subcommand."""
+    tree = build_tree(create_subcommand_parser())
+    text = _unroff((MAN_DIR / "btrfs-backup-ng.1").read_text())
+    root_flags = {
+        flag for item in tree["flags"] for flag in item["long"] if flag != "--help"
+    }
+    missing = sorted(
+        flag for flag in root_flags if not re.search(re.escape(flag) + r"\b", text)
+    )
+    assert not missing, (
+        f"btrfs-backup-ng.1 does not document root flags: {' '.join(missing)}"
+    )
+
+
 def test_the_no_man_page_list_names_only_real_commands():
     """A command that gains a man page must drop off the exception list."""
     known = {name for name, _ in _commands()}
