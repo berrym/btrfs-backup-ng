@@ -55,7 +55,7 @@ def _snapper(monkeypatch, outcome):
     )
     monkeypatch.setattr(run_cli, "assert_target_mounted", lambda *a: None)
     monkeypatch.setattr(
-        run_cli, "snapper_destination_options", lambda *a: {"compress": "none"}
+        run_cli, "snapper_destination_options", lambda *a, **k: {"compress": "none"}
     )
     monkeypatch.setattr(run_cli, "_snapper_catch_up_selector", lambda *a: None)
     monkeypatch.setattr(run_cli, "_prune_snapper_after_transfer", lambda *a: True)

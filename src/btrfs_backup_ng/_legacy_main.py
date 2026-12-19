@@ -408,6 +408,7 @@ def log_initial_settings(options):
     logger.info(__util__.log_heading(f"Started at {time.ctime()}"))
     logger.debug(__util__.log_heading("Settings"))
     logger.debug("Enable btrfs debugging: %r", options["btrfs_debug"])
+    logger.debug("Send compressed data: %r", options.get("compressed_data", False))
     logger.debug("Don't take a new snapshot: %r", options["no_snapshot"])
     logger.debug("Number of snapshots to keep: %d", options["num_snapshots"])
     logger.debug("Number of backups to keep: %s", options["num_backups"])
@@ -675,6 +676,8 @@ def build_endpoint_kwargs(options):
         "convert_rw": options["convert_rw"],
         "subvolume_sync": options["sync"],
         "btrfs_debug": options["btrfs_debug"],
+        # Pre-option caller dictionaries default to false.
+        "compressed_data": options.get("compressed_data", False),
         "fs_checks": options.get("fs_checks", "auto"),
         "ssh_opts": options["ssh_opt"],
         "ssh_sudo": options["ssh_sudo"],
@@ -759,6 +762,16 @@ def legacy_main(argv: list[str] | None = None) -> int:
         default=False,
         action="store_true",
         help="Enable debugging on btrfs send / receive.",
+    )
+    transfer_group = global_parser[0].add_argument_group("Global transfer settings")
+    transfer_group.add_argument(
+        "--compressed-data",
+        default=False,
+        action="store_true",
+        help=(
+            "Run btrfs send with --compressed-data: data compressed on the "
+            "filesystem is sent as stored (send stream v2)."
+        ),
     )
 
     command_line = " ".join(argv)

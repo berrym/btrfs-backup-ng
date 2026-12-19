@@ -551,6 +551,16 @@ def _parse_global(data: dict[str, Any]) -> GlobalConfig:
             f"Invalid [global] btrfs_debug: {btrfs_debug!r}. It must be true or false."
         )
 
+    # The same refusal, for the same reason: a truthy non-bool would quietly put
+    # --compressed-data on every send, and that flag needs a receiver that can
+    # read stream v2.
+    compressed_data = data.get("compressed_data", False)
+    if not isinstance(compressed_data, bool):
+        raise ConfigError(
+            f"Invalid [global] compressed_data: {compressed_data!r}. "
+            "It must be true or false."
+        )
+
     return GlobalConfig(
         snapshot_dir=data.get("snapshot_dir", ".snapshots"),
         snapshot_dir_subvolume=_parse_snapshot_dir_subvolume(
@@ -569,6 +579,7 @@ def _parse_global(data: dict[str, Any]) -> GlobalConfig:
         quiet=data.get("quiet", False),
         verbose=data.get("verbose", False),
         btrfs_debug=btrfs_debug,
+        compressed_data=compressed_data,
     )
 
 
@@ -595,6 +606,7 @@ _KNOWN_GLOBAL_KEYS = {
     "quiet",
     "verbose",
     "btrfs_debug",
+    "compressed_data",
 }
 _KNOWN_RETENTION_KEYS = {
     "min",

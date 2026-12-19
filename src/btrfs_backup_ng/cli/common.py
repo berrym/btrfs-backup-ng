@@ -4,10 +4,13 @@ import argparse
 import logging
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .. import __util__
 from ..core.target import parse_target
+
+if TYPE_CHECKING:
+    from ..config import Config
 
 logger = logging.getLogger(__name__)
 
@@ -354,6 +357,21 @@ def add_verbosity_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def add_compressed_data_arg(parser: argparse.ArgumentParser) -> None:
+    """Add ``--compressed-data`` to a parser: one spelling for every parser
+    that carries the global flags."""
+    group = parser.add_argument_group("Transfer options")
+    group.add_argument(
+        "--compressed-data",
+        action="store_true",
+        help="Run btrfs send with --compressed-data: data that is compressed on "
+        "the filesystem is sent as stored, in send stream v2. Needs btrfs-progs "
+        "6.0 or later on every sender and receiver and Linux 6.0 or later on "
+        "the sender; checked before anything is sent. Same as "
+        "[global] compressed_data",
+    )
+
+
 def get_log_level(args: argparse.Namespace) -> str:
     """Determine the console log level from the command line.
 
@@ -476,6 +494,21 @@ def btrfs_debug_enabled(args: argparse.Namespace | None, config=None) -> bool:
     return bool(getattr(global_config, "btrfs_debug", False))
 
 
+def compressed_data_enabled(args: argparse.Namespace | None, config=None) -> bool:
+    """Whether every ``btrfs send`` runs with ``--compressed-data``: the one
+    answer for every command, from the flag or from ``[global]
+    compressed_data``.
+
+    A command that holds no ``Config`` passes what ``apply_configured_verbosity``
+    read for it; passing nothing means "no configuration".
+    """
+    if args is not None and getattr(args, "compressed_data", False):
+        return True
+    return bool(
+        getattr(getattr(config, "global_config", None), "compressed_data", False)
+    )
+
+
 def config_log_level(args: argparse.Namespace | None, config=None) -> str | None:
     """The console level the configuration asks for, or None to leave it be.
 
@@ -517,9 +550,41 @@ def apply_config_verbosity(args: argparse.Namespace | None, config=None) -> None
         set_console_level(level)
 
 
-def apply_configured_verbosity(args: argparse.Namespace | None) -> None:
+def load_configured(
+    config_path: str | None = None, *, quiet: bool = False
+) -> "Config | None":
+    """The configuration a command that takes a location (``restore``,
+    ``verify``, ``snapper``) reads for its ``[global]`` settings, or None.
+
+    Best-effort: no configuration is None, and one that is missing or does not
+    load is None too -- a convenience lookup must not be the reason a restore
+    cannot start. That is said at WARNING, since the settings it holds are then
+    not applied, and ``compressed_data`` is one that decides what is sent.
+    ``quiet`` says it at DEBUG instead, for a second lookup of a configuration
+    the command has already reported on (``apply_configured_verbosity``).
+    """
+    from ..config import ConfigError, find_config_file, load_config
+
+    try:
+        path = find_config_file(config_path)
+        if path is None:
+            return None
+        config, _warnings = load_config(path)
+        return config
+    except (ConfigError, OSError) as e:
+        logger.log(
+            logging.DEBUG if quiet else logging.WARNING,
+            "Configuration not read, its settings not applied: %s",
+            e,
+        )
+        return None
+
+
+def apply_configured_verbosity(
+    args: argparse.Namespace | None, *, default_locations: bool = False
+) -> "Config | None":
     """Apply ``[global] quiet`` / ``verbose`` / ``btrfs_debug`` for a command
-    that reads the configuration without keeping it.
+    that reads the configuration without keeping it, and return what was read.
 
     The direct-mode commands -- ``restore`` on a location, ``verify``,
     ``estimate`` on paths, ``snapper list/backup/status`` -- read the
@@ -528,20 +593,23 @@ def apply_configured_verbosity(args: argparse.Namespace | None) -> None:
     those commands were the exception to "every command that reads a
     configuration applies them". This finds and loads the configuration the
     same way they do (the operator's ``-c``, else the default locations) and
-    applies it; a configuration that is missing or does not load changes
-    nothing here, as those commands already tolerate that.
-    """
-    from ..config import ConfigError, find_config_file, load_config
+    applies it. A configuration that is missing or does not load changes
+    nothing here, as those commands already tolerate that, and is said once,
+    here (``load_configured``). The command uses what is returned for its
+    other ``[global]`` settings rather than reading the file again.
 
-    try:
-        path = find_config_file(getattr(args, "config", None))
-        if path is None:
-            return
-        config, _warnings = load_config(path)
-    except (ConfigError, OSError) as e:
-        logger.debug("Configured verbosity not applied: %s", e)
-        return
-    apply_config_verbosity(args, config)
+    ``default_locations`` reads the default locations alone, for a command
+    whose ``config`` is not a configuration file: ``snapper``'s is a snapper
+    config name (``snapper backup root``, ``snapper list -c root``), and the
+    global ``-c`` does not reach its subcommands
+    (``_keep_global_options_across_subcommands`` in ``cli.dispatcher``). Read
+    as a path, ``root`` is a configuration file that is not there.
+    """
+    path = None if default_locations else getattr(args, "config", None)
+    config = load_configured(path)
+    if config is not None:
+        apply_config_verbosity(args, config)
+    return config
 
 
 def get_timestamp_format(config=None) -> str:
@@ -655,7 +723,11 @@ def thread_ssh_target_config(kwargs: dict, target) -> None:
 
 
 def snapper_destination_options(
-    config, target, compress_override: str | None = None
+    config,
+    target,
+    compress_override: str | None = None,
+    *,
+    compressed_data: bool = False,
 ) -> dict[str, Any]:
     """The endpoint options for a snapper volume's destination ``target``.
 
@@ -665,12 +737,16 @@ def snapper_destination_options(
     same backups. A snapper destination has no snapshot prefix (its backups are
     numbered slots), and the transfer stall timeout is a global setting that
     the per-target helpers do not thread.
+
+    ``compressed_data`` reaches the send through the destination: the transfer
+    layer builds the sending source from it (``_create_snapper_snapshot_wrapper``).
     """
     options: dict[str, Any] = {
         "path": target.path,
         "snap_prefix": "",
         "timestamp_format": get_timestamp_format(config),
         "transfer_stall_timeout": config.global_config.transfer_stall_timeout,
+        "compressed_data": compressed_data,
     }
     thread_ssh_target_config(options, target)
     thread_raw_encryption(options, target)

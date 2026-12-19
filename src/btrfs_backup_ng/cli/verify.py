@@ -20,8 +20,10 @@ from ..__logger__ import create_logger
 from .common import (
     apply_configured_verbosity,
     btrfs_debug_enabled,
+    compressed_data_enabled,
     get_fs_checks_mode,
     get_log_level,
+    load_configured,
     resolve_timestamp_format,
 )
 
@@ -44,7 +46,9 @@ def execute(args: argparse.Namespace) -> int:
     # the machine-readable report there, and the console logger writes to it.
     if not getattr(args, "json", False):
         create_logger(False, level=get_log_level(args))
-        apply_configured_verbosity(args)
+        configured = apply_configured_verbosity(args)
+    else:
+        configured = load_configured(getattr(args, "config", None))
 
     # Build endpoint kwargs. Thread timestamp_format so custom-named snapshots
     # are parsed (otherwise verify silently skips them and can report success).
@@ -53,6 +57,8 @@ def execute(args: argparse.Namespace) -> int:
         "convert_rw": False,
         "subvolume_sync": False,
         "btrfs_debug": btrfs_debug_enabled(args),
+        # --level full restores from this endpoint, so it sends.
+        "compressed_data": compressed_data_enabled(args, configured),
         "fs_checks": get_fs_checks_mode(args),
         "timestamp_format": resolve_timestamp_format(
             getattr(args, "timestamp_format", None),

@@ -12,7 +12,10 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
+
+if TYPE_CHECKING:
+    from ..core.compressed_send import BtrfsHost
 
 # Set up logging
 logging.basicConfig(
@@ -132,6 +135,31 @@ def check_remote_program(
     ):
         return None, (stderr.strip() or f"ssh exited {returncode}")
     return False, ""
+
+
+def remote_btrfs_host(
+    host: str,
+    port: Optional[int] = None,
+    identity_file: Optional[str] = None,
+) -> Tuple[Optional["BtrfsHost"], str]:
+    """The remote's btrfs-progs and kernel, as send stream v2 needs them.
+
+    The question a transfer asks (``core.compressed_send.host_question``,
+    ``SSHEndpoint.stream_v2_host``), over a plain ssh connection. Returns
+    (host, "") when the remote answered -- a btrfs it does not have is a host
+    with no version -- and (None, reason) when the question could not be asked,
+    which says nothing about what is installed there.
+    """
+    from ..core.compressed_send import host_question, read_host_answer
+
+    cmd = ssh_command_base(host, port, identity_file)
+    cmd.append(f"sh -c {shlex.quote(host_question())}")
+
+    returncode, stdout, stderr = run_command(cmd)
+
+    if returncode in (255, LOCAL_FAILURE):
+        return None, (stderr.strip() or f"ssh exited {returncode}")
+    return read_host_answer(stdout, where=host), ""
 
 
 def test_sudo_access(

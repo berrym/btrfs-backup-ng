@@ -69,7 +69,7 @@ def rig(monkeypatch):
         "btrfs_backup_ng.snapper.SnapperScanner", lambda *a, **k: object()
     )
     monkeypatch.setattr(
-        run_cli, "snapper_destination_options", lambda *a: {"compress": "none"}
+        run_cli, "snapper_destination_options", lambda *a, **k: {"compress": "none"}
     )
     monkeypatch.setattr(run_cli, "_snapper_catch_up_selector", lambda *a: None)
     monkeypatch.setattr(run_cli, "_prune_snapper_after_transfer", lambda *a: True)

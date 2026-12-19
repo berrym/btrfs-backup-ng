@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`--compressed-data` / `[global] compressed_data = true`: every data-carrying
+  `btrfs send` runs with `--compressed-data` (send stream v2), so extents
+  compressed on the filesystem cross the wire as stored.** Off by default,
+  boolean-only; covers `run`, `transfer`, `restore` (including `--volume`),
+  `verify --level full` and `snapper backup`/`restore` on every target type;
+  the modern flag precedes the subcommand, legacy mode takes it after the
+  paths. Stream v2 needs btrfs-progs 6.0+ on the sender and on every receiver
+  and Linux 6.0+ on the sender; each side is checked before anything is sent,
+  over ssh where it is remote, and one that cannot do it is named with its
+  version; `doctor` asks the same of this host and every ssh:// target
+  (`stream_v2_support`). A receiver on a kernel older than 6.0 is warned, once,
+  that it will decompress the data; `btrfs receive` is unchanged. Raw streams
+  written with this option contain v2 and need btrfs-progs 6.0+ to restore.
+  There is no fallback to an uncompressed stream. Global only and independent
+  of a target's `compress`, which it often makes unnecessary; `estimate` and
+  non-`full` `verify` use `--no-data` and do not get the flag, and estimates
+  and progress count the uncompressed data.
+
 ## [0.10.1] - 2026-11-11
 
 A follow-up to 0.10.0 about what a run says and what a lock does under

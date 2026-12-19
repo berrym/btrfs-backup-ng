@@ -71,6 +71,10 @@ SSH targets are reachable (connection test)
 .IP \(bu 2
 Required compression programs are installed (zstd, gzip, etc.)
 .IP \(bu 2
+With \fBcompressed_data\fR on, this host can send stream v2 (btrfs-progs and
+Linux 6.0 or newer) and every \fBssh://\fR target can receive it (btrfs-progs
+6.0 or newer)
+.IP \(bu 2
 Retention policies are valid and reasonable
 .SS Snapshot Health Checks
 .IP \(bu 2

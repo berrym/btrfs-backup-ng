@@ -70,6 +70,7 @@ parallel_targets = 5
 quiet = true
 verbose = false
 btrfs_debug = true
+compressed_data = true
 
 [global.retention]
 min = "3d"

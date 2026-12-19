@@ -14,6 +14,7 @@ _btrfs_backup_ng() {
         '--quiet[Suppress non-essential output]' \
         '--debug[Enable debug output]' \
         '--btrfs-debug[Run btrfs send and receive with -vv and log every line they print, one per file operation; implies --debug. Same as [global] btrfs_debug]' \
+        '--compressed-data[Run btrfs send with --compressed-data: data that is compressed on the filesystem is sent as stored, in send stream v2. Needs btrfs-progs 6.0 or later on every sender and receiver and Linux 6.0 or later on the sender; checked before anything is sent. Same as [global] compressed_data]' \
         '-V[Show version and exit]' \
         '--version[Show version and exit]' \
         '-c[Path to configuration file]' \

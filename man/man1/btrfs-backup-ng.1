@@ -57,6 +57,45 @@ in the configuration file. In legacy mode the option has always existed as
 .BR \-\-btrfs-debug ;
 until this release its output was discarded.
 .TP
+.B \-\-compressed\-data
+Run data-carrying
+.B btrfs send
+operations with
+.BR \-\-compressed\-data ,
+sending data compressed on the filesystem as it is stored instead of
+decompressing it. The flag implies send stream version 2. The config-reading
+send commands accept the flag and \fBcompressed_data = true\fR under
+\fB[global]\fR: \fBrun\fR, \fBtransfer\fR, \fBrestore\fR (including
+\fB\-\-volume\fR), \fBverify \-\-level full\fR and \fBsnapper backup\fR/\fBrestore\fR,
+for local, \fBraw://\fR, \fBraw+ssh://\fR and \fBssh://\fR targets.
+.IP
+Stream v2 needs btrfs-progs 6.0 or newer on the sender and every receiver, and
+Linux 6.0 or newer on the sending host. A Linux 6.0+ receiver writes the data
+as stored; an older one decompresses it and writes normally.
+.B btrfs receive
+is unchanged and needs no option. Raw files written with this option contain
+v2 streams and need btrfs-progs 6.0 or newer to restore, whatever the restore's
+own setting. Both sides are asked for these versions before anything is sent,
+over
+.B ssh
+where they are remote: a side that lacks one is named with its version and the
+run is refused, and a receiver on a kernel older than 6.0 is warned, once, that
+it will decompress the data. There is no fallback to an uncompressed stream.
+.B doctor
+asks the same of this host and of every \fBssh://\fR target.
+.IP
+\fBestimate\fR and non-\fBfull\fR \fBverify\fR levels use \fBbtrfs send \-\-no\-data\fR
+and deliberately do not get this flag. Size estimates, the space check and
+progress are measured on the uncompressed data, so they overstate a compressed
+stream: progress can end short of 100%. The setting is global only and
+independent of a target's
+.B compress
+setting; it is off by default. Put the flag before the subcommand. Legacy mode
+accepts only the flag, after the paths:
+.RS
+.B btrfs-backup-ng /source /dest \-\-compressed\-data
+.RE
+.TP
 .BR \-V ", " \-\-version
 Show version and exit.
 .TP

@@ -16,6 +16,7 @@ from .common import (
     report_transfer_outcome,
     apply_config_verbosity,
     btrfs_debug_enabled,
+    compressed_data_enabled,
     resolve_snapshot_dir,
     assert_target_mounted,
     get_log_level,
@@ -133,6 +134,9 @@ def execute_transfer(args: argparse.Namespace) -> int:
                 "convert_rw": False,
                 "subvolume_sync": False,
                 "btrfs_debug": btrfs_debug_enabled(args, config),
+                # The source's: its send flags are used on every route, an
+                # ssh:// target's own pipeline included.
+                "compressed_data": compressed_data_enabled(args, config),
                 "fs_checks": "auto",
                 "timestamp_format": get_timestamp_format(config),
             }

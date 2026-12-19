@@ -38,6 +38,7 @@ from typing import (
     Iterator,
     List,
     Optional,
+    Sequence,
     Tuple,
     TypeVar,
     cast,
@@ -63,6 +64,11 @@ from btrfs_backup_ng.__logger__ import logger  # noqa: E402
 from btrfs_backup_ng import lifecycle  # noqa: E402
 from btrfs_backup_ng.lifecycle import track as track_child  # noqa: E402
 from btrfs_backup_ng.endpoint.raw_metadata import StructureVerdict  # noqa: E402
+from btrfs_backup_ng.core.compressed_send import (  # noqa: E402
+    BtrfsHost,
+    host_question,
+    read_host_answer,
+)
 from btrfs_backup_ng.core.errors import (  # noqa: E402
     TransientNetworkError,
     classify_error,
@@ -182,6 +188,18 @@ def _frame_sudo_password(password: str) -> str:
             f"passed to the remote is {limit - 1} bytes."
         )
     return f"{size:0{_PASSWORD_FRAME_DIGITS}d}{line}"
+
+
+def _source_send_flags(snapshot: Any) -> list[str]:
+    """The ``btrfs send`` flags of the endpoint ``snapshot`` belongs to.
+
+    An ssh:// target runs the local ``btrfs send`` of its own pipeline, but the
+    send is the source's: its flags decide what the stream is, and they are
+    what ``core.operations._require_stream_v2_support`` checked before the
+    transfer started. The target's own configuration does not enter into it.
+    """
+    flags = getattr(getattr(snapshot, "endpoint", None), "send_flags", None)
+    return [str(flag) for flag in flags] if isinstance(flags, list) else []
 
 
 def _build_receive_command(
@@ -533,6 +551,8 @@ class SSHEndpoint(Endpoint):
 
         # Cache for diagnostics to avoid redundant testing
         self._diagnostics_cache: Dict[str, Tuple[Dict[str, bool], float]] = {}
+        # What stream_v2_host asked the remote, once.
+        self._btrfs_host: Optional[BtrfsHost] = None
         self._diagnostics_cache_timeout = 300  # 5 minutes
 
         self.config["path"] = self.config.get("path", "/")
@@ -816,6 +836,42 @@ class SSHEndpoint(Endpoint):
     def __repr__(self) -> str:
         username: str = self.config.get("username", "")
         return f"(SSH) {username}@{self.hostname}:{self.config['path']}"
+
+    def stream_v2_host(self) -> BtrfsHost:
+        """The remote host's btrfs-progs and kernel, asked once per endpoint.
+
+        One question, unprivileged (``core.compressed_send.host_question``):
+        ``btrfs --version`` needs no privilege, and under ``ssh_sudo`` with a
+        password it would wait for one this connection may not have. The sbin
+        directories that sudo's secure_path searches and a login PATH may leave
+        out are added to the question's own PATH, so the btrfs that the receive
+        will run is the one asked. What could not be asked or read is None,
+        below every requirement.
+        """
+        if self._btrfs_host is not None:
+            return self._btrfs_host
+        username = self.config.get("username") or ""
+        where = f"{username}@{self.hostname}" if username else str(self.hostname)
+        answer = ""
+        try:
+            # Marked not-a-path, so the script is passed on as written; `sh`
+            # is never elevated (_build_remote_command elevates btrfs alone).
+            result = self._exec_remote_command(
+                [("sh", False), ("-c", False), (host_question(), False)],
+                check=False,
+                timeout=30,
+                stdout=subprocess.PIPE,
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            logger.debug("Could not ask %s for its btrfs-progs: %s", where, e)
+        else:
+            output = result.stdout
+            if isinstance(output, bytes):
+                output = output.decode(errors="replace")
+            if isinstance(output, str):
+                answer = output
+        self._btrfs_host = read_host_answer(answer, where=where)
+        return self._btrfs_host
 
     def delete_snapshots(self, snapshots: List[Any], **kwargs: Any) -> DeletionResult:
         """Delete the given snapshots (subvolumes) on the remote host via SSH.
@@ -1273,7 +1329,7 @@ class SSHEndpoint(Endpoint):
         back over ssh). Incremental restore threads ``-p <parent>``.
         """
         remote_snap = self._normalize_path(snapshot.get_path())
-        argv: List[str] = ["btrfs", "send"]
+        argv: List[str] = ["btrfs", "send", *self.send_flags]
         if parent is not None:
             argv += ["-p", self._normalize_path(parent.get_path())]
         for clone in clones or []:
@@ -3794,6 +3850,7 @@ print(json.dumps(result))
         snapshot_name: str,
         parent_path: Optional[str] = None,
         show_progress: bool = False,
+        send_flags: Sequence[str] = (),
     ) -> bool:
         """Execute btrfs send | ssh btrfs receive transfer with progress.
 
@@ -3806,6 +3863,7 @@ print(json.dumps(result))
             snapshot_name: Name of the snapshot being transferred
             parent_path: Optional parent snapshot for incremental transfer
             show_progress: Whether to show progress bars during transfer
+            send_flags: The source's ``btrfs send`` flags (``_source_send_flags``)
 
         Returns:
             True if transfer succeeded, False otherwise
@@ -3837,6 +3895,7 @@ print(json.dumps(result))
             parent_path=parent_path,
             password_sudo=bool(use_sudo) and not passwordless_available,
             show_progress=show_progress,
+            send_flags=send_flags,
         )
 
     def _do_shell_pipeline_transfer(
@@ -3847,6 +3906,7 @@ print(json.dumps(result))
         parent_path: Optional[str] = None,
         show_progress: bool = False,
         password_sudo: bool = False,
+        send_flags: Sequence[str] = (),
     ) -> bool:
         """Execute transfer using a shell pipeline.
 
@@ -3856,6 +3916,7 @@ print(json.dumps(result))
             snapshot_name: Name of the snapshot being transferred
             parent_path: Optional parent snapshot for incremental transfer
             show_progress: Whether to show progress bars during transfer
+            send_flags: The source's ``btrfs send`` flags (``_source_send_flags``)
 
         Returns:
             True if transfer succeeded, False otherwise
@@ -3892,7 +3953,12 @@ print(json.dumps(result))
             )
 
         # Build send command
-        send_parts = [*__util__.sudo_argv(allow_prompt=True), "btrfs", "send"]
+        send_parts = [
+            *__util__.sudo_argv(allow_prompt=True),
+            "btrfs",
+            "send",
+            *send_flags,
+        ]
         if is_incremental and parent_path is not None:
             send_parts.extend(["-p", shlex.quote(parent_path)])
             logger.info(f"Using parent: {os.path.basename(parent_path)}")
@@ -4140,6 +4206,7 @@ print(json.dumps(result))
         snapshot_name: str,
         parent_path: Optional[str] = None,
         show_progress: bool = False,
+        send_flags: Sequence[str] = (),
     ) -> bool:
         """Transfer using pre-fetched sudo password with pv for progress.
 
@@ -4158,6 +4225,7 @@ print(json.dumps(result))
             snapshot_name: Name of the snapshot being transferred
             parent_path: Optional parent snapshot for incremental transfer
             show_progress: Whether to show progress bars during transfer
+            send_flags: The source's ``btrfs send`` flags (``_source_send_flags``)
 
         Returns:
             True if transfer succeeded, False otherwise
@@ -4210,6 +4278,7 @@ print(json.dumps(result))
             snapshot_name=snapshot_name,
             parent_path=parent_path,
             show_progress=show_progress,
+            send_flags=send_flags,
         )
 
     def _try_direct_transfer(
@@ -4220,9 +4289,14 @@ print(json.dumps(result))
         parent_path: Optional[str] = None,
         max_wait_time: int = DEFAULT_TRANSFER_TIMEOUT,
         show_progress: bool = False,
+        send_flags: Sequence[str] = (),
         **kwargs: Any,
     ) -> bool:
-        """Direct SSH transfer for btrfs-backup-ng, using robust logic and logging."""
+        """Direct SSH transfer for btrfs-backup-ng, using robust logic and logging.
+
+        ``send_flags`` are the source's ``btrfs send`` flags
+        (``_source_send_flags``): this endpoint runs the send, the source owns it.
+        """
         logger.debug("Entering _try_direct_transfer")
         logger.debug(f"Source path: {source_path}")
         logger.debug(f"Destination path: {dest_path}")
@@ -4276,6 +4350,7 @@ print(json.dumps(result))
                 snapshot_name=snapshot_name,
                 parent_path=parent_path,
                 show_progress=show_progress,
+                send_flags=send_flags,
             )
 
         # Find buffer program for progress display and reliability
@@ -4306,7 +4381,7 @@ print(json.dumps(result))
             start_time = time.time()
 
             # Create the btrfs send command
-            send_cmd = ["btrfs", "send", *self.btrfs_flags]
+            send_cmd = ["btrfs", "send", *self.btrfs_flags, *send_flags]
             if parent_path and os.path.exists(parent_path):
                 send_cmd.extend(["-p", parent_path])
                 logger.debug(f"Using incremental send with parent: {parent_path}")
@@ -4698,6 +4773,7 @@ print(json.dumps(result))
                         parent_path=parent_path,
                         max_wait_time=timeout,
                         show_progress=show_progress,
+                        send_flags=_source_send_flags(snapshot),
                     )
 
                     if success:

@@ -16,6 +16,16 @@ These options can be used with any command:
 --btrfs-debug       Run btrfs send and receive with -vv and log every line they
                     print, one per file operation, as it arrives; implies
                     --debug. Same as [global] btrfs_debug = true
+--compressed-data   Send filesystem-compressed data as stored; implies send
+                    stream v2. Config commands also accept [global]
+                    compressed_data = true; put the flag before the subcommand.
+                    Legacy accepts only the flag, after the paths. Requires
+                    btrfs-progs 6.0+ on sender and every receiver, and Linux
+                    6.0+ on the sender; checked over ssh before the transfer
+                    and by doctor, and a side that lacks it is named. Raw
+                    streams written with this option contain v2 and need
+                    btrfs-progs 6.0+ to restore; no btrfs receive flag is
+                    needed. Estimates and progress count uncompressed data
 ```
 
 ## Where SSH Options Live

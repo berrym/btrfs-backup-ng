@@ -16,7 +16,9 @@ from ..snapper.scanner import SnapperNotFoundError
 from .common import (
     apply_configured_verbosity,
     btrfs_debug_enabled,
+    compressed_data_enabled,
     get_log_level,
+    load_configured,
     resolve_timestamp_format,
 )
 
@@ -100,7 +102,8 @@ def _handle_detect(args: argparse.Namespace) -> int:
 
 def _handle_list(args: argparse.Namespace) -> int:
     """Handle 'snapper list' command."""
-    apply_configured_verbosity(args)
+    # -c names a snapper config here, not a configuration file.
+    apply_configured_verbosity(args, default_locations=True)
     try:
         scanner = SnapperScanner()
     except SnapperNotFoundError as e:
@@ -209,7 +212,8 @@ def _handle_backup(args: argparse.Namespace) -> int:
     # Set up Rich logging like other commands
     log_level = get_log_level(args)
     create_logger(False, level=log_level)
-    apply_configured_verbosity(args)
+    # CONFIG names a snapper config here, not a configuration file.
+    configured = apply_configured_verbosity(args, default_locations=True)
 
     try:
         scanner = SnapperScanner()
@@ -239,6 +243,7 @@ def _handle_backup(args: argparse.Namespace) -> int:
             getattr(args, "timestamp_format", None),
             getattr(args, "config", None),
         ),
+        "compressed_data": compressed_data_enabled(args, configured),
     }
     # Thread SSH options so ssh:// (remote btrfs receive) and raw+ssh:// targets
     # honor --ssh-sudo / --ssh-key.
@@ -397,7 +402,8 @@ def _handle_status(args: argparse.Namespace) -> int:
     from ..core.operations import _list_snapper_backups_at_destination
     from ..endpoint import choose_endpoint
 
-    apply_configured_verbosity(args)
+    # -c names a snapper config here, not a configuration file.
+    apply_configured_verbosity(args, default_locations=True)
     try:
         scanner = SnapperScanner()
     except SnapperNotFoundError as e:
@@ -557,9 +563,17 @@ def _handle_restore(args: argparse.Namespace) -> int:
         restore_snapper_snapshots,
     )
 
-    # Set up Rich logging
+    # The [global] settings this command uses, read from the default locations:
+    # CONFIG names a snapper config here, not a configuration file. With --json,
+    # read before the console logger is set up: it writes to stdout, where the
+    # listing goes, so a configuration that could not be read is said elsewhere.
     log_level = get_log_level(args)
-    create_logger(False, level=log_level)
+    if getattr(args, "json", False):
+        configured = load_configured(None)
+        create_logger(False, level=log_level)
+    else:
+        create_logger(False, level=log_level)
+        configured = apply_configured_verbosity(args, default_locations=True)
 
     source_path = args.source
 
@@ -578,6 +592,9 @@ def _handle_restore(args: argparse.Namespace) -> int:
     # the slot, with every line they print logged.
     if btrfs_debug_enabled(args):
         endpoint_options["btrfs_debug"] = True
+    # The send that reads the location back.
+    if compressed_data_enabled(args, configured):
+        endpoint_options["compressed_data"] = True
     if getattr(args, "ssh_key", None):
         endpoint_options["ssh_identity_file"] = args.ssh_key
         endpoint_options["ssh_key"] = args.ssh_key

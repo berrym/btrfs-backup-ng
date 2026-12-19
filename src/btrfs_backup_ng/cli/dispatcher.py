@@ -11,6 +11,7 @@ from typing import Callable
 from .. import __util__, lifecycle
 from ..__logger__ import logger
 from .common import (
+    add_compressed_data_arg,
     add_fs_checks_args,
     add_progress_args,
     add_remote_lock_arg,
@@ -164,6 +165,7 @@ def create_subcommand_parser() -> argparse.ArgumentParser:
     )
 
     add_verbosity_args(parser)
+    add_compressed_data_arg(parser)
 
     parser.add_argument(
         "-V",
