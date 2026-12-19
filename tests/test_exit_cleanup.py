@@ -388,6 +388,28 @@ signal.raise_signal(signal.SIGTERM)
         assert proc.returncode == -signal.SIGTERM, proc.stderr
         assert (tmp_path / "writer-at-release").read_text() == "False"
 
+    def test_a_fatal_signal_during_a_wait_for_the_child_still_ends(self, tmp_path):
+        """The handler runs inside ``wait``, which holds the child's lock, and
+        must not wait for that lock itself: Python 3.15 does so without a
+        timeout."""
+        proc = _run(
+            """
+import os, signal, subprocess, threading
+from btrfs_backup_ng import lifecycle
+lifecycle.install_signal_handlers()
+child = lifecycle.track(subprocess.Popen(["sleep", "30"]))
+def release():
+    open("writer-at-release", "w").write(str(lifecycle._running(child)))
+lifecycle.register("lock", release, lifecycle.STAGE_LOCKS)
+threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGTERM)).start()
+child.wait()
+""",
+            tmp_path,
+            timeout=20,
+        )
+        assert proc.returncode == -signal.SIGTERM, proc.stderr
+        assert (tmp_path / "writer-at-release").read_text() == "False"
+
 
 class TestTheControlDirectory:
     def test_its_removal_is_registered_before_it_exists(self, tmp_path, monkeypatch):

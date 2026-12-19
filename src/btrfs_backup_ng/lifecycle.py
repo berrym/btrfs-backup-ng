@@ -79,8 +79,8 @@ import functools
 import logging
 import os
 import signal
-import subprocess
 import threading
+import time
 import weakref
 from contextlib import contextmanager
 from typing import Any, Callable, Iterator, Optional
@@ -273,17 +273,18 @@ def stop_processes(procs: "list[Any]", grace: float = TERMINATE_GRACE) -> None:
             except Exception:  # noqa: BLE001 - already reaped
                 pass
         wait = grace if signum == signal.SIGTERM and interrupted is None else 2.0
-        for proc in live:
-            try:
-                proc.wait(timeout=wait)
-            except subprocess.TimeoutExpired:
-                pass
-            except KeyboardInterrupt as exc:
-                interrupted = interrupted or exc
-                break
-            except Exception:  # noqa: BLE001 - best-effort teardown
-                pass
-        live = [p for p in live if _running(p)]
+        # Not ``proc.wait``: this runs in a signal handler too, and the code it
+        # interrupted can be inside ``wait`` for the same child, holding its
+        # lock. Python 3.15 then waits for that lock without a timeout.
+        deadline = time.monotonic() + wait
+        try:
+            while (live := [p for p in live if _running(p)]) and (
+                time.monotonic() < deadline
+            ):
+                time.sleep(0.01)
+        except KeyboardInterrupt as exc:
+            interrupted = interrupted or exc
+            live = [p for p in live if _running(p)]
         if not live:
             break
     if live:
