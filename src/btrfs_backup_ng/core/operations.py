@@ -2951,7 +2951,8 @@ def _clear_leftover_slot(destination_endpoint, snapshot_num) -> None:
     written = incoming_sub if found == "SUBVOL" else incoming_dir
     store = _lock_store_of(destination_endpoint)
     age = store.age_of(written) if store is not None else None
-    if age is None:
+    # No store is no clock: the same refusal as an age that could not be read.
+    if store is None or age is None:
         raise __util__.SnapshotTransferError(
             f"{incoming_dir} is there, and when it was last written could not be "
             f"read against the target's clock, so it cannot be told from a receive "
