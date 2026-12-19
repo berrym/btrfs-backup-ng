@@ -2540,23 +2540,6 @@ print(json.dumps(result))
             )
             raise
 
-    def _btrfs_send(self, source: str, stdout_pipe: Any) -> subprocess.Popen[Any]:
-        """Run btrfs send locally and pipe its output."""
-        command = ["btrfs", "send", source]
-        logger.debug("Preparing to execute btrfs send: %s", command)
-        try:
-            process = track_child(
-                subprocess.Popen(command, stdout=stdout_pipe, stderr=subprocess.PIPE)
-            )
-            tail_stderr(
-                process, log_as="btrfs send" if self.config.get("btrfs_debug") else None
-            )
-            logger.debug("btrfs send process started successfully: %s", command)
-            return process
-        except Exception as e:
-            logger.error("Failed to start btrfs send process: %s", e)
-            raise
-
     def _normalize_path(self, val: Any) -> str:
         if val is None:
             return ""
