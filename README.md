@@ -1832,8 +1832,11 @@ Two situations are refused before anything is transferred:
 | `--dry-run` | Show what would be restored without making changes |
 | `--no-incremental` | Send every snapshot in full (no `-p`). The chain a snapshot depends on is still brought |
 | `--overwrite` | **Not supported.** Reports that existing snapshots were left in place and continues; nothing at the destination is deleted. Remove a snapshot yourself to replace it |
-| `--in-place` | **Not implemented.** The command refuses and restores nothing. Restore to a staging directory, verify it, and swap the subvolumes yourself (Strategy 2 below) |
-| `--yes-i-know-what-i-am-doing` | Confirm dangerous operations; it does not unlock `--in-place` |
+| `--in-place` | With `--volume`: replace the volume by the restored snapshot. The replaced volume is kept (Strategy 4 below). Needs root |
+| `--undo` | With `--in-place`: take the last in-place restore of the volume back, from wherever it got to |
+| `--resume` | With `--in-place`: finish an in-place restore that was interrupted |
+| `--no-space-check` | With `--in-place`: go on when the space the restore needs is not there or cannot be measured |
+| `--yes-i-know-what-i-am-doing` | Confirm dangerous operations; `--in-place` does not ask for it |
 | `--prefix PREFIX` | Snapshot prefix filter (include trailing hyphen, e.g., `home-`) |
 | `--ssh-sudo` | Use sudo on remote for btrfs commands |
 | `--ssh-key FILE` | SSH private key file for authentication |
@@ -2109,27 +2112,79 @@ ssh backup@server "sudo btrfs send -p /backups/home/home-20260103-120000 \
 - Easy to make mistakes with complex commands
 - Must manually manage snapshot prefixes and naming
 
-#### Strategy 4: In-Place Restore (not available in this release)
+#### Strategy 4: In-Place Restore
 
-`restore --in-place` is accepted by the parser and **refuses**: it restores
-nothing and exits 2. Earlier releases accepted the flag and ran the ordinary
-restore, which lands the snapshot as a nested subvolume at
-`DESTINATION/<snapshot name>` and replaces nothing -- reporting success for a
-location that was never replaced. The refusal is deliberate until the real
-thing exists.
+**Best for:** Replacing a whole volume, such as `/home`, with one command and a way back
 
-What in-place restore will be, when it lands: receive the backup into a
-staging subvolume next to the live one, **verify the staged copy against the
-backup's recorded identity** (`received_uuid` for btrfs backups, the sealed
-sha256 for raw), and only on a positive verdict rename the live subvolume
-aside and the staged one into place. Nothing is deleted at any step; rollback
-is the rename in reverse. It applies to any subvolume that is not the running
-root; the running root can only be replaced from a rescue system, where it is
-just another subvolume. btrfs-backup-ng does not touch the bootloader and
-never will.
+```bash
+# What would be done, without doing it
+sudo btrfs-backup-ng restore --volume /home --in-place --snapshot home-20260104-120000 --dry-run
 
-Until then, Strategy 2 is that procedure done by hand, with the same
-deliver-then-swap ordering and the same rollback.
+# Replace /home by that snapshot (the newest one when none is named)
+sudo btrfs-backup-ng restore --volume /home --in-place --snapshot home-20260104-120000
+
+# Go back to the volume as it was
+sudo btrfs-backup-ng restore --volume /home --in-place --undo
+```
+
+Run it from a directory outside the volume, with nobody logged in whose files are in it.
+
+**What it does**
+
+1. Restores the snapshot into the volume's snapshot directory, unless it is still there, and checks that the copy is read-only and carries the identity the backup records for it. From a btrfs backup only that snapshot is brought; a raw backup's stream also needs the streams it was made against.
+2. Makes a writable snapshot of that copy.
+3. Unmounts the volume everywhere it is mounted.
+4. Exchanges the volume and the writable snapshot in one step, so the volume's name always stands for one of the two.
+5. Mounts it again, with the options each mount had.
+
+Nothing is deleted. The volume that was replaced is kept, complete, in `DIR/.btrfs-backup-ng.replaced/`, where `DIR` is `snapshot_dir`; the command prints its path and the `btrfs subvolume delete` that frees its space. The next backup is an increment on the snapshot the volume now comes from.
+
+**What it needs**
+
+- Root, and `--volume`: the volume, its snapshot directory and its backups are read from the configuration. A backup location and a destination on the command line cannot be replaced in place.
+- The snapshots outside the volume: an absolute `snapshot_dir` on the same filesystem, with `snapshot_dir_subvolume` set. [`migrate-history`](#keeping-snapshots-outside-the-volume) moves them there and prints both settings. Snapshots inside the volume would be replaced with it.
+- Room for the restored snapshot. A filesystem that fills up during the restore also fails what is being written to the volume, so a restore whose size does not fit, or cannot be measured, is refused before anything is transferred. `--no-space-check` goes on regardless.
+
+**What it refuses, changing nothing**
+
+- The running root, or a subvolume the running system is inside. It can only be replaced from a rescue system. btrfs-backup-ng does not touch the bootloader.
+- A volume something has open: a process with a working directory, an open or mapped file, or its program in it. They are listed by process. What is open would go on working in the replaced volume.
+- Subvolumes inside the volume, which a snapshot does not contain; other filesystems mounted inside it; a directory of it mounted by itself.
+- A mount point that systemd mounts on access (an automount unit). Once unmounted it is mounted again by whoever looks at it, and would then show the replaced volume. The refusal names the unit; stop it for the time of the restore.
+- An `/etc/fstab` entry that mounts the volume by `subvolid=`, which after the restore is the number of the replaced one. Name it by `subvol=`. The same goes for a mount unit written by hand, which is not looked at.
+- A volume that is the default subvolume of its filesystem (`btrfs subvolume get-default`): a mount that names no subvolume gets the default by its number.
+- A volume that is still mounted somewhere after it was unmounted for the system: in a container, or in a service with mounts of its own that do not follow the system's. The process is named, and the volume is mounted again as it was.
+- A snapper volume, which has snapper's own rollback.
+
+**When it is interrupted**
+
+Both subvolumes are whole at every moment, whether it was killed, interrupted with Ctrl-C, or a step failed. A restore that was stopped is not started over: `--in-place --resume` finishes it, and `--in-place --undo` takes it back, also when the volume was left unmounted. One that was stopped before it got to the volume has only its preparations removed, by either. Neither does anything if the two subvolumes are not where the interrupted run left them.
+
+**A volume that is not mounted by itself**
+
+A volume that is only reached inside the mount of the subvolume above it cannot be unmounted, so nothing refuses a file that is opened in the instant of the exchange: it stays with the replaced volume. What has the volume open before that is found and refused as above.
+
+**Other runs at the same time**
+
+An in-place restore, `--resume` and `--undo` hold the lock that `run` and `migrate-history` take, so neither of those overlaps with it. `snapshot`, `prune` and `transfer` do not take that lock. Do not run them for the volume, by hand or from a timer, while it is being replaced, finished or taken back: a snapshot taken in that moment is of whichever volume is there, and a prune or a transfer works on a history the restore is reading.
+
+**After a restore that was killed**
+
+A restore from an `ssh://` target that was killed outright leaves its ssh connection behind for up to a minute, with the volume still mounted where that connection runs. `--resume` and `--undo` refuse for as long, naming the ssh process; end it, or wait until it is gone.
+
+**Exported volumes**
+
+A volume exported over NFS is not held open by its clients in any way the system shows. Stop the export for the time of the restore; clients otherwise go on in the replaced volume.
+
+**Pros:**
+- One command, with every check before anything is transferred
+- The copy is verified before the volume is touched
+- The replaced volume is kept, and `--undo` puts it back
+
+**Cons:**
+- The volume has to be free: unmounted for a moment, nothing open in it
+- The snapshots have to be outside the volume first
+- Needs room for the restored copy beside the live data
 
 #### Strategy Comparison
 
@@ -2138,7 +2193,7 @@ deliver-then-swap ordering and the same rollback.
 | Temporary location | Highest | Slow | Requires extra | Low | File recovery, verification |
 | Rename with snapshots | High | Medium | Requires extra | Medium | Full replacement with rollback |
 | Manual btrfs commands | Medium | Fast | Minimal | High | Advanced users, scripting |
-| In-place restore | -- | -- | -- | -- | Not available in this release; the command refuses |
+| In-place restore | High | Medium | Requires extra | Low | Replacing a whole volume, with undo |
 
 #### Recommendations by Scenario
 
@@ -2146,13 +2201,13 @@ deliver-then-swap ordering and the same rollback.
 → Use Strategy 1 (temporary location), copy just the files you need
 
 **"My system is corrupted, I need to restore /home":**
-→ Use Strategy 2 (rename with snapshots)
+→ Use Strategy 4 (in-place restore), or Strategy 2 to do the same by hand
 
 **"I'm setting up a new machine from backups":**
 → Use Strategy 1 or the restore command directly - there's nothing to lose
 
 **"I'm writing an automated disaster recovery script":**
-→ Use Strategy 3 (manual commands); `--in-place` is not available in this release
+→ Use Strategy 3 (manual commands), or Strategy 4 where btrfs-backup-ng is installed
 
 **"I'm in a minimal recovery environment without btrfs-backup-ng":**
 → Use Strategy 3 (manual btrfs send/receive)

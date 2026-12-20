@@ -2,11 +2,11 @@
 
 ``--overwrite`` was withdrawn in 0.9.6 and the CLI help said so; the man page
 kept saying "Overwrite existing snapshots at destination instead of skipping
-them" through 0.9.8. ``--in-place`` was documented as a disaster-recovery
-strategy while doing nothing. The help text, the man page and the README's
-options table are three descriptions of one flag, and a reader may meet any
-one of them first. This pins them to each other for the options whose truth
-is "does not do what its name says".
+them" through 0.9.8. The help text, the man page and the README's options
+table are three descriptions of one flag, and a reader may meet any one of
+them first. This pins them to each other for the options whose truth is "does
+not do what its name says", and for ``--in-place``, which was one of them
+until it was implemented, pins that none of the three still says so.
 """
 
 from __future__ import annotations
@@ -25,7 +25,6 @@ README = ROOT / "README.md"
 #: flag -> the phrase every description of it must carry
 WITHDRAWN = {
     "--overwrite": "not supported",
-    "--in-place": "not implemented",
 }
 
 
@@ -43,7 +42,7 @@ def _restore_help(flag: str) -> str:
 
 def _man_entry(flag: str) -> str:
     text = MAN.read_text(encoding="utf-8")
-    escaped = "\\-\\-" + flag[2:]  # the roff source writes --in-place as \-\-in-place
+    escaped = "\\-\\-" + flag[2:]  # the roff source writes --overwrite as \-\-overwrite
     m = re.search(
         r"\.B " + re.escape(escaped) + r"\n(.*?)(?=\n\.TP|\n\.SS|\n\.SH)", text, re.S
     )
@@ -68,3 +67,14 @@ def test_help_man_and_readme_agree(flag, phrase):
         assert phrase in text.lower(), (
             f"{where} for {flag} does not say '{phrase}': {text!r}"
         )
+
+
+def test_in_place_is_described_as_what_it_does():
+    for where, text in (
+        ("argparse help", _restore_help("--in-place")),
+        ("man page", _man_entry("--in-place")),
+        ("README options table", _readme_row("--in-place")),
+    ):
+        assert "not implemented" not in text.lower(), where
+        assert "replace the volume" in " ".join(text.split()), (where, text)
+        assert "--volume" in text.replace("\\-", "-").replace("\\fB", ""), where

@@ -131,7 +131,7 @@ _btrfs_backup_ng() {
                     COMPREPLY=($(compgen -W "backfill-metadata encrypt list verify -h --help $global_opts" -- "$cur")) ;;
             esac ;;
         restore)
-            COMPREPLY=($(compgen -W "-h --help -l --list -s --snapshot --before -a --all -i --interactive --dry-run --no-incremental --skip-verify --overwrite --in-place --yes-i-know-what-i-am-doing --prefix --timestamp-format --ssh-sudo --ssh-key --ssh-auth-sock --compress --rate-limit --gpg-keyring --openssl-cipher --fs-checks --no-fs-checks --ssh-host-key-policy --skip-remote-lock -c --config --volume --target --list-volumes --to --status --unlock --cleanup --progress --no-progress $global_opts" -- "$cur")) ;;
+            COMPREPLY=($(compgen -W "-h --help -l --list -s --snapshot --before -a --all -i --interactive --dry-run --no-incremental --skip-verify --overwrite --in-place --undo --resume --no-space-check --yes-i-know-what-i-am-doing --prefix --timestamp-format --ssh-sudo --ssh-key --ssh-auth-sock --compress --rate-limit --gpg-keyring --openssl-cipher --fs-checks --no-fs-checks --ssh-host-key-policy --skip-remote-lock -c --config --volume --target --list-volumes --to --status --unlock --cleanup --progress --no-progress $global_opts" -- "$cur")) ;;
         run)
             COMPREPLY=($(compgen -W "-h --help --dry-run --parallel-volumes --parallel-targets --compress --rate-limit --newest-only --no-check-space --force --safety-margin --progress --no-progress $global_opts" -- "$cur")) ;;
         snapper)
