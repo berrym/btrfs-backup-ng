@@ -20,6 +20,7 @@ import hashlib
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -148,3 +149,67 @@ class TestARawStoreOnAReadOnlyMedium:
         assert "No active locks" in status.stdout or "restore:" not in status.stdout, (
             status.stdout
         )
+
+
+class TestARestoreBesideSnapshotsAlreadyThere:
+    def test_a_second_snapshot_from_a_raw_target_lands_beside_the_first(
+        self, btrfs_source_and_dest, tmp_path
+    ):
+        """The destination already holds a snapshot of the volume. The one
+        restored beside it joins the destination's listing; it ended with
+        "prefixes don't match" after the copy had landed and been verified.
+
+        The older one goes first: restoring the newer one first brings its
+        parent along, and the second restore would have nothing to do."""
+        source, medium = btrfs_source_and_dest
+        data = source / "vol"
+        subprocess.run(
+            ["btrfs", "subvolume", "create", str(data)], check=True, capture_output=True
+        )
+        store = medium / "store"
+        store.mkdir()
+        config = tmp_path / "config.toml"
+        config.write_text(
+            '[global]\nsnapshot_dir = ".snapshots"\n\n[global.retention]\nmin = "all"\n'
+            f'\n[[volumes]]\npath = "{data}"\nsnapshot_prefix = "vol-"\n'
+            f'\n[[volumes.targets]]\npath = "raw://{store}"\n'
+        )
+        names = []
+        for content in (b"one", b"two"):
+            (data / "payload.bin").write_bytes(content)
+            backed_up = _cli("-c", str(config), "run")
+            assert backed_up.returncode == 0, backed_up.stdout + backed_up.stderr
+            streams = sorted(
+                p.name[: -len(".btrfs")]
+                for p in store.iterdir()
+                if p.name.endswith(".btrfs")
+            )
+            names.append(streams[-1])
+            time.sleep(1.1)
+        first, second = names
+        assert first != second
+
+        restore_to = source / "restored"
+        restore_to.mkdir()
+        for name, content in ((first, b"one"), (second, b"two")):
+            restored = _cli(
+                "-c",
+                str(config),
+                "restore",
+                "--volume",
+                str(data),
+                "--to",
+                str(restore_to),
+                "--snapshot",
+                name,
+            )
+            text = restored.stdout + restored.stderr
+            assert restored.returncode == 0, text
+            assert "prefixes don't match" not in text
+            assert (restore_to / name / "payload.bin").read_bytes() == content
+            assert sorted(
+                p.name for p in restore_to.iterdir() if p.name.startswith("vol-")
+            ) == [n for n in (first, second) if n <= name]
+        assert sorted(
+            p.name for p in restore_to.iterdir() if p.name.startswith("vol-")
+        ) == [first, second]
