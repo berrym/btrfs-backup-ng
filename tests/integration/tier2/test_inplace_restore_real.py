@@ -492,8 +492,14 @@ def test_a_volume_that_is_not_mounted_by_itself(rig: _Rig):
         holder.kill()
         holder.wait()
 
+    caveat = "opened in the instant of the exchange"
+    dry = rig.in_place("--snapshot", s1, "--dry-run")
+    assert dry.returncode == 0 and caveat in " ".join(dry.stdout.split())
+    assert _id(rig.home) == old
+
     done = rig.in_place("--snapshot", s1)
     assert done.returncode == 0, done.stdout + done.stderr
+    assert caveat in " ".join((done.stdout + done.stderr).split())
     assert sorted(p.name for p in rig.home.iterdir()) == ["first"]
     (kept,) = [p for p in (rig.anchor / WORKSPACE).iterdir() if p.is_dir()]
     assert _id(kept) == old and (kept / "after-the-backups").exists()

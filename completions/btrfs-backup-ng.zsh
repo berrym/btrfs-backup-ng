@@ -332,7 +332,7 @@ _btrfs_backup_ng() {
                         '--no-incremental[Force full transfers (don'\''t use incremental)]' \
                         '--skip-verify[Skip the pre-restore integrity check for raw backups (restore even if the stored stream'\''s checksum no longer matches, and skip the extra read). Use for last-copy recovery of a partially-corrupt backup.]' \
                         '--overwrite[Not supported in this release: existing snapshots are left in place and a warning is printed. Remove a snapshot yourself to replace it]' \
-                        '--in-place[With --volume: replace the volume by the restored snapshot. The snapshot is restored and verified in the volume'\''s snapshot directory, which must be outside the volume; then the volume is unmounted, exchanged with a writable snapshot of that copy, and mounted again. The replaced volume is kept. Needs root]' \
+                        '--in-place[With --volume: replace the volume by the restored snapshot. The snapshot is restored and verified in the volume'\''s snapshot directory, which must be outside the volume; then the volume is unmounted, exchanged with a writable snapshot of that copy, and mounted again. The replaced volume is kept. Needs root. Run no snapshot, prune or transfer of the volume meanwhile]' \
                         '--undo[With --in-place: take the last in-place restore of the volume back, from wherever it got to]' \
                         '--resume[With --in-place: finish an in-place restore that was interrupted]' \
                         '--no-space-check[With --in-place: go on when the space the restore needs is not there or cannot be measured]' \

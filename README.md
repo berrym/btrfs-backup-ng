@@ -2164,6 +2164,14 @@ Both subvolumes are whole at every moment, whether it was killed, interrupted wi
 
 A volume that is only reached inside the mount of the subvolume above it cannot be unmounted, so nothing refuses a file that is opened in the instant of the exchange: it stays with the replaced volume. What has the volume open before that is found and refused as above.
 
+**Other runs at the same time**
+
+An in-place restore, `--resume` and `--undo` hold the lock that `run` and `migrate-history` take, so neither of those overlaps with it. `snapshot`, `prune` and `transfer` do not take that lock. Do not run them for the volume, by hand or from a timer, while it is being replaced, finished or taken back: a snapshot taken in that moment is of whichever volume is there, and a prune or a transfer works on a history the restore is reading.
+
+**After a restore that was killed**
+
+A restore from an `ssh://` target that was killed outright leaves its ssh connection behind for up to a minute, with the volume still mounted where that connection runs. `--resume` and `--undo` refuse for as long, naming the ssh process; end it, or wait until it is gone.
+
 **Exported volumes**
 
 A volume exported over NFS is not held open by its clients in any way the system shows. Stop the export for the time of the restore; clients otherwise go on in the replaced volume.

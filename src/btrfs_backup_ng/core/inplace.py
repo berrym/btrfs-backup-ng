@@ -894,6 +894,13 @@ class InPlace:
             # already is mounted nowhere now, and is only in its journal.
             points = {m["mount_point"] for m in now}
             now += [m for m in journal.mounts if m["mount_point"] not in points]
+        if not now:
+            logger.warning(
+                "%s is not mounted by itself and cannot be unmounted: a file "
+                "opened in the instant of the exchange stays with the replaced "
+                "volume.",
+                self.volume,
+            )
         journal.mounts = now
         journal.state = intent
         try:
@@ -912,7 +919,9 @@ class InPlace:
                     f"{self.volume} is still mounted where the system's mounts "
                     f"do not reach: {', '.join(elsewhere[:20])}. What runs "
                     "there would go on in the replaced volume. End it first. "
-                    "Nothing was exchanged."
+                    "An ssh connection that an interrupted run of this program "
+                    "left behind ends by itself within a minute. Nothing was "
+                    "exchanged."
                 )
             self._exchange(journal, expected)
         except BaseException:

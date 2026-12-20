@@ -173,12 +173,19 @@ def _replace(
     dry_run = bool(getattr(args, "dry_run", False))
     name, identity = _deliver(args, volume, history, timestamp_format, dry_run)
     if dry_run:
-        where = ", ".join(m.mount_point for m in mounts) or "nowhere by itself"
+        where = ", ".join(m.mount_point for m in mounts)
+        how = (
+            f"(mounted {where}) would be unmounted, exchanged with a writable "
+            f"snapshot of {history / name}, and mounted again"
+            if mounts
+            else "is not mounted by itself and cannot be unmounted: it would "
+            f"be exchanged with a writable snapshot of {history / name} as it "
+            "is, and a file opened in the instant of the exchange would stay "
+            "with the replaced volume"
+        )
         print(
-            f"Dry run: {volume.path} (mounted {where}) would be unmounted, "
-            f"exchanged with a writable snapshot of {history / name}, and "
-            f"mounted again. The volume as it is would be kept in "
-            f"{work.shown_workspace}. {NOTHING}"
+            f"Dry run: {volume.path} {how}. The volume as it is would be kept "
+            f"in {work.shown_workspace}. {NOTHING}"
         )
         return 0
     journal = work.stage(name, identity, mounts)

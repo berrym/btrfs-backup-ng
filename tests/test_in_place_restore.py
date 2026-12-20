@@ -526,11 +526,35 @@ class TestTheExchange:
             lambda of, proc="/proc": ["/data (process 9 (x))"],
         )
         journal = _journal(work)
-        with pytest.raises(InPlaceRefused, match=r"/data \(process 9 \(x\)\)"):
+        with pytest.raises(InPlaceRefused, match=r"/data \(process 9 \(x\)\)") as e:
             work.replace(journal)
+        # What a killed run of this program leaves there goes away unaided.
+        assert "ends by itself within a minute" in str(e.value)
         assert work.where(journal) == BEFORE
         assert [c[0] for c in work.host.asked if c[0] != "cat"] == ["umount", "mount"]
         assert work.written == [REPLACING, STAGED]
+
+    def test_a_volume_that_cannot_be_unmounted_is_replaced_and_it_is_said(
+        self, work, caplog
+    ):
+        """Reached only inside the mount above it: nothing is unmounted, so
+        nothing would refuse a file opened in the instant of the exchange."""
+        work.host.table = "".join(
+            line for line in TABLE.splitlines(keepends=True) if " /home " not in line
+        )
+        journal = _journal(work)
+        with caplog.at_level("WARNING"):
+            work.replace(journal)
+        assert work.where(journal) == AFTER
+        assert not [c for c in work.host.asked if c[0] in ("umount", "mount")]
+        assert any("instant of the exchange" in r.getMessage() for r in caplog.records)
+
+    def test_a_volume_that_is_unmounted_first_has_no_such_caveat(self, work, caplog):
+        with caplog.at_level("WARNING"):
+            work.replace(_journal(work))
+        assert not any(
+            "instant of the exchange" in r.getMessage() for r in caplog.records
+        )
 
     def test_interrupted_right_after_the_exchange_it_is_not_called_untouched(
         self, work, monkeypatch

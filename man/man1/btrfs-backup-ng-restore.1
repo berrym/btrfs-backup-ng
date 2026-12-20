@@ -281,6 +281,18 @@ A volume that is only reached inside the mount of the subvolume above it
 cannot be unmounted, so a file opened in the instant of the exchange stays
 with the replaced volume. Clients of a volume exported over NFS are not seen
 to have it open: stop the export for the time of the restore.
+.PP
+An in-place restore, \fB\-\-resume\fR and \fB\-\-undo\fR hold the lock that
+\fBrun\fR and \fBmigrate-history\fR take. \fBsnapshot\fR, \fBprune\fR and
+\fBtransfer\fR do not take it: do not run them for the volume, by hand or
+from a timer, while it is being replaced, finished or taken back. A snapshot
+taken in that moment is of whichever volume is there, and a prune or a
+transfer works on a history the restore is reading.
+.PP
+A restore from an \fBssh://\fR target that was killed outright leaves its ssh
+connection behind for up to a minute, with the volume still mounted where that
+connection runs. \fB\-\-resume\fR and \fB\-\-undo\fR refuse for as long,
+naming the ssh process; end it, or wait until it is gone.
 .SH EXAMPLES
 .TP
 List available snapshots:

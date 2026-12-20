@@ -737,7 +737,8 @@ Config-driven restore:
         "snapshot is restored and verified in the volume's snapshot directory, "
         "which must be outside the volume; then the volume is unmounted, "
         "exchanged with a writable snapshot of that copy, and mounted again. "
-        "The replaced volume is kept. Needs root",
+        "The replaced volume is kept. Needs root. Run no snapshot, prune or "
+        "transfer of the volume meanwhile",
     )
     restore_parser.add_argument(
         "--undo",
