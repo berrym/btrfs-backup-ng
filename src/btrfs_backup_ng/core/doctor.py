@@ -14,6 +14,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable
 
+from . import remote_source
 from .target import TargetKind, TargetScheme, parse_target
 
 from .. import __util__
@@ -670,6 +671,24 @@ class Doctor:
             # disagree. Exists-and-on-btrfs used to be reported "valid" here,
             # for a plain directory btrfs refuses to snapshot, and the snapper
             # config and snapshot_dir were not asked about at all.
+            if remote_source.is_remote(volume):
+                # A path on another host. Asked of this machine it would be
+                # reported missing, or found as another subvolume.
+                findings.append(
+                    DiagnosticFinding(
+                        category=DiagnosticCategory.CONFIG,
+                        severity=DiagnosticSeverity.WARN,
+                        check_name="volume_paths",
+                        message=(
+                            f"Volume {volume.path} is on another host and is "
+                            "not examined from here. `list` and `status` read "
+                            "it; `run`, `snapshot`, `transfer` and `prune` "
+                            "refuse it and back up nothing of it."
+                        ),
+                        details={"path": volume.path},
+                    )
+                )
+                continue
             snapper_source = volume.snapper
             problems = backup_volume_problems(
                 volume.path,
@@ -1410,6 +1429,41 @@ class Doctor:
     # Transfer/Operation Checks
     # =========================================================================
 
+    def _source_lock_findings(
+        self, volume: Any
+    ) -> tuple[list[DiagnosticFinding], bool]:
+        """The locks beside a local volume's snapshots, and whether they could
+        be examined."""
+        from ..__util__ import AbortError
+        from ..cli.common import resolve_snapshot_dir
+        from ..sshutil.lock import LOCK_DIR_NAME
+
+        try:
+            snapshot_dir = resolve_snapshot_dir(
+                volume.snapshot_dir,
+                Path(volume.path),
+                subvolume=volume.snapshot_dir_subvolume,
+            )
+        except AbortError as e:
+            # An absolute snapshot_dir whose base is not there. The volume
+            # check reports the base; this one says the locks could not be
+            # examined, which "No locks held" would have hidden.
+            return [
+                DiagnosticFinding(
+                    category=DiagnosticCategory.TRANSFERS,
+                    severity=DiagnosticSeverity.WARN,
+                    check_name="stale_locks",
+                    message=f"Could not examine the locks of {volume.path}: {e}",
+                    details={"path": volume.path, "error": str(e)},
+                )
+            ], False
+        lock_path = snapshot_dir / LOCK_DIR_NAME
+        if lock_path.is_dir():
+            return self._lock_store_findings(str(snapshot_dir)), True
+        if lock_path.exists():
+            return self._lock_file_findings(snapshot_dir, lock_path), True
+        return [], True
+
     def _check_stale_locks(self) -> list[DiagnosticFinding]:
         """Report every pin held at each volume's snapshot directory and at
         each target's lock store, say who holds it, and offer the fixes that
@@ -1451,10 +1505,6 @@ class Doctor:
         if not self.config:
             return findings
 
-        from ..__util__ import AbortError
-        from ..cli.common import resolve_snapshot_dir
-        from ..sshutil.lock import LOCK_DIR_NAME
-
         volumes = self.config.get_enabled_volumes()
         volume_filter = getattr(self, "_volume_filter", None)
         seen_targets: set[str] = set()
@@ -1462,31 +1512,26 @@ class Doctor:
         for volume in volumes:
             if volume_filter and volume.path != volume_filter:
                 continue
-            try:
-                snapshot_dir = resolve_snapshot_dir(
-                    volume.snapshot_dir,
-                    Path(volume.path),
-                    subvolume=volume.snapshot_dir_subvolume,
-                )
-            except AbortError as e:
-                # An absolute snapshot_dir whose base is not there. The volume
-                # check reports the base; this one says the locks could not be
-                # examined, which "No locks held" would have hidden.
+            if remote_source.is_remote(volume):
+                # Its locks are on its host, in the store beside its
+                # snapshots. Its targets' stores are examined below as any.
                 findings.append(
                     DiagnosticFinding(
                         category=DiagnosticCategory.TRANSFERS,
-                        severity=DiagnosticSeverity.WARN,
+                        severity=DiagnosticSeverity.INFO,
                         check_name="stale_locks",
-                        message=f"Could not examine the locks of {volume.path}: {e}",
-                        details={"path": volume.path, "error": str(e)},
+                        message=(
+                            f"The locks of {volume.path} are on its host and "
+                            "are not examined from here."
+                        ),
+                        details={"path": volume.path},
                     )
                 )
-                continue
-            lock_path = snapshot_dir / LOCK_DIR_NAME
-            if lock_path.is_dir():
-                findings.extend(self._lock_store_findings(str(snapshot_dir)))
-            elif lock_path.exists():
-                findings.extend(self._lock_file_findings(snapshot_dir, lock_path))
+            else:
+                found, examined = self._source_lock_findings(volume)
+                findings.extend(found)
+                if not examined:
+                    continue
             for target in getattr(volume, "targets", None) or ():
                 path = getattr(target, "path", None)
                 if not path or path in seen_targets:

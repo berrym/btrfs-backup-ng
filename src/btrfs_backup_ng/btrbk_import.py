@@ -25,6 +25,7 @@ from pathlib import Path
 
 from .__util__ import toml_str
 from .retention import MIN_KEEP_ALL, parse_duration
+from .core.target import parse_target
 from .core.transfer import COMPRESSION_PROGRAMS
 from .endpoint.raw_metadata import COMPRESSION_CONFIG
 
@@ -923,12 +924,19 @@ def convert_to_toml(btrbk_config: BtrbkConfig) -> tuple[str, list[str]]:
                 "Consider using explicit mount point."
             )
 
+        # btrbk writes a volume on another host as ssh://host/path or as
+        # host:/path. The second form is a relative path to everything here.
+        volume_base = volume.path
+        short_form = re.fullmatch(r"([^/:\s]+):(/.*)", volume_base)
+        if short_form and not volume_base.startswith("ssh://"):
+            volume_base = f"ssh://{short_form.group(1)}{short_form.group(2)}"
+
         for subvolume in volume.subvolumes:
             # Build full path
             if subvolume.path.startswith("/"):
                 full_path = subvolume.path
             else:
-                full_path = f"{volume.path.rstrip('/')}/{subvolume.path}"
+                full_path = f"{volume_base.rstrip('/')}/{subvolume.path}"
 
             # Check for 'subvolume .' anti-pattern
             if subvolume.path == ".":
@@ -936,17 +944,63 @@ def convert_to_toml(btrbk_config: BtrbkConfig) -> tuple[str, list[str]]:
                     f"Line {subvolume.line}: 'subvolume .' detected. "
                     "This often causes confusion. Consider using explicit path."
                 )
-                full_path = volume.path
+                full_path = volume_base
+
+            # A btrbk volume may be on another host (`volume ssh://host/mnt`).
+            # It is carried over as one: the connection settings btrbk reads
+            # at the narrowest scope, and a prefix from the path on that host,
+            # never from the URL.
+            remote_volume = full_path.startswith("ssh://")
+            local_part = full_path
+            volume_ssh_lines: list[str] = []
+            if remote_volume:
+
+                def volume_option(name: str) -> str | None:
+                    value = (
+                        subvolume.options.get(name)
+                        or volume.options.get(name)
+                        or btrbk_config.global_options.get(name)
+                    )
+                    return None if _is_disabled(value) else value
+
+                rest = full_path[len("ssh://") :]
+                ssh_user = volume_option("ssh_user")
+                if ssh_user and "@" not in rest.split("/", 1)[0]:
+                    full_path = f"ssh://{ssh_user}@{rest}"
+                local_part = parse_target(full_path).path or "/"
+                backend = volume_option("backend") or volume_option("backend_remote")
+                if not backend or "sudo" in str(backend).lower():
+                    volume_ssh_lines.append("ssh_sudo = true")
+                ssh_identity = volume_option("ssh_identity")
+                if ssh_identity:
+                    volume_ssh_lines.append("ssh_key = " + toml_str(ssh_identity))
+                ssh_port = volume_option("ssh_port")
+                if ssh_port:
+                    port = str(ssh_port).strip()
+                    if port.isdigit():
+                        volume_ssh_lines.append(f"ssh_port = {port}")
+                    else:
+                        warnings.append(
+                            f"Line {subvolume.line}: ssh_port {ssh_port!r} is not a "
+                            f"number and was not carried over"
+                        )
+                warnings.append(
+                    f"Line {subvolume.line}: {full_path} is a volume on another "
+                    "host. `list` and `status` read it; `run`, `snapshot`, "
+                    "`transfer` and `prune` refuse it and go on with the other "
+                    "volumes."
+                )
 
             lines.append("[[volumes]]")
             lines.append("path = " + toml_str(full_path))
+            lines.extend(volume_ssh_lines)
 
             # Snapshot prefix from options or generate from path
             prefix = subvolume.options.get(
                 "snapshot_name", volume.options.get("snapshot_name", "")
             )
             if not prefix:
-                prefix = full_path.strip("/").replace("/", "-") or "root"
+                prefix = local_part.strip("/").replace("/", "-") or "root"
             lines.append("snapshot_prefix = " + toml_str(prefix))
 
             # Snapshot directory

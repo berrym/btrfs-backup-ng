@@ -313,6 +313,33 @@ rate_limit = "50M"
 daily = 14
 .fi
 .RE
+.SS A volume on another host
+A volume's \fBpath\fR may name a subvolume on another host, with the keys
+that reach it:
+.PP
+.RS
+.nf
+[[volumes]]
+path = "ssh://backup@db1.example.net/srv/data"
+snapshot_prefix = "db1-data-"   # required
+ssh_sudo = true
+.fi
+.RE
+.PP
+\fBssh_sudo\fR, \fBssh_port\fR, \fBssh_key\fR, \fBssh_auth_sock\fR,
+\fBssh_password_auth\fR, \fBssh_host_key_policy\fR and
+\fBskip_remote_lock\fR mean what they mean on a target, and are ignored with
+a warning on a volume of this machine. \fBsnapshot_prefix\fR is required: no
+name is made from a URL. \fBsnapshot_dir\fR and \fBsnapshot_dir_subvolume\fR
+name a directory and a subvolume on that host; an absolute global
+\fBsnapshot_dir\fR is a directory of this machine and is not inherited, so the
+volume names its own. \fBsource = "snapper"\fR is refused.
+.PP
+\fBlist\fR and \fBstatus\fR read such a volume on its host. \fBrun\fR,
+\fBsnapshot\fR, \fBtransfer\fR, \fBprune\fR, \fBestimate --volume\fR,
+\fBmigrate-history\fR and \fBrestore --in-place\fR work on this machine's
+filesystem only: they refuse it by name, go on with the other volumes and exit
+non-zero. \fBconfig validate\fR exits 2 for it and \fBdoctor\fR warns.
 .SS Raw targets
 Raw targets write btrfs send streams to files instead of using btrfs receive.
 This enables backups to non-btrfs filesystems with optional compression and

@@ -73,6 +73,9 @@ class TopLevel:
     """A filesystem's top level, mounted at ``root``."""
 
     root: Path
+    #: A descriptor on the mount namespace this process was in before it made
+    #: its own: where the mounts of everybody else are. -1 when there is none.
+    host: int = -1
 
     def path(self, path: str | Path) -> Path:
         """Where ``path`` is below the top level.
@@ -108,12 +111,20 @@ def mounted_top_level(path: str | Path) -> Iterator[TopLevel]:
         raise __util__.AbortError(
             f"{path} is on {mount.fs_type}, not on a btrfs filesystem."
         )
-    _enter_private_namespace()
-    _make_mount_point()
-    _mount("-t", "btrfs", "-o", "subvolid=5", _source(mount, path), str(MOUNT_POINT))
+    host = os.open("/proc/self/ns/mnt", os.O_RDONLY | os.O_CLOEXEC)
     try:
-        yield TopLevel(MOUNT_POINT)
+        _enter_private_namespace()
+        _make_mount_point()
+        _mount(
+            "-t", "btrfs", "-o", "subvolid=5", _source(mount, path), str(MOUNT_POINT)
+        )
+    except BaseException:
+        os.close(host)
+        raise
+    try:
+        yield TopLevel(MOUNT_POINT, host)
     finally:
+        os.close(host)
         done = subprocess.run(
             ["umount", str(MOUNT_POINT)], capture_output=True, text=True
         )

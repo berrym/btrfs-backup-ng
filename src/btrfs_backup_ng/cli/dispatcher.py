@@ -735,14 +735,34 @@ Config-driven restore:
     restore_parser.add_argument(
         "--in-place",
         action="store_true",
-        help="Not implemented in this release: the command refuses and restores "
-        "nothing. Restore to a staging directory, verify it, and swap the "
-        "subvolumes yourself (README, Strategy 2)",
+        help="With --volume: replace the volume by the restored snapshot. The "
+        "snapshot is restored and verified in the volume's snapshot directory, "
+        "which must be outside the volume; then the volume is unmounted, "
+        "exchanged with a writable snapshot of that copy, and mounted again. "
+        "The replaced volume is kept. Needs root. Run no snapshot, prune or "
+        "transfer of the volume meanwhile",
+    )
+    restore_parser.add_argument(
+        "--undo",
+        action="store_true",
+        help="With --in-place: take the last in-place restore of the volume "
+        "back, from wherever it got to",
+    )
+    restore_parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="With --in-place: finish an in-place restore that was interrupted",
+    )
+    restore_parser.add_argument(
+        "--no-space-check",
+        action="store_true",
+        help="With --in-place: go on when the space the restore needs is not "
+        "there or cannot be measured",
     )
     restore_parser.add_argument(
         "--yes-i-know-what-i-am-doing",
         action="store_true",
-        help="Confirm dangerous operations like in-place restore",
+        help="Confirm dangerous operations",
     )
     restore_parser.add_argument(
         "--prefix",

@@ -4,11 +4,13 @@ Handles config file discovery, parsing, and validation with helpful error messag
 """
 
 import os
+import re
 import posixpath
 import pwd
 import tomllib
 import uuid
 from pathlib import Path
+from urllib.parse import urlparse
 from typing import Any, Optional
 
 from .schema import (
@@ -211,11 +213,11 @@ def _parse_retention(data: dict[str, Any]) -> RetentionConfig:
 VALID_HOST_KEY_POLICIES = ("accept-new", "strict")
 
 
-def _validate_host_key_policy(value: Any, path: str) -> str:
+def _validate_host_key_policy(value: Any, path: str, what: str = "target") -> str:
     """Validate the ssh_host_key_policy value, failing closed on anything unrecognized."""
     if value not in VALID_HOST_KEY_POLICIES:
         raise ConfigError(
-            f"Invalid ssh_host_key_policy {value!r} for target {path}. "
+            f"Invalid ssh_host_key_policy {value!r} for {what} {path}. "
             f"Valid: {list(VALID_HOST_KEY_POLICIES)}"
         )
     return value
@@ -437,6 +439,66 @@ def _parse_snapshot_dir_subvolume(
     return parsed
 
 
+_VOLUME_SSH_KEYS = (
+    "ssh_sudo",
+    "ssh_port",
+    "ssh_key",
+    "ssh_auth_sock",
+    "ssh_password_auth",
+    "ssh_host_key_policy",
+    "skip_remote_lock",
+)
+
+
+def _volume_is_remote(path: Any) -> bool:
+    """Whether a volume's path names another host; refuses what is neither.
+
+    A volume is a subvolume on this machine or, as ``ssh://``, on another. The
+    other forms a target may take hold backups and are not volumes, and a path
+    that is none of them (``user@host:/path``) would be resolved on this
+    machine as a directory named like that.
+    """
+    from ..core.target import TargetKind, parse_target
+
+    scheme = parse_target(path)
+    form = 'Write it as path = "ssh://[user@]host[:port]/path".'
+    if scheme.kind is TargetKind.SSH:
+        if not scheme.host or not scheme.path.startswith("/"):
+            raise ConfigError(
+                f"Volume '{path}' does not name a host and an absolute path on "
+                f"it. {form}"
+            )
+        # The endpoint reads the URL with urlparse. What the two readings
+        # could take differently is refused here, where the file is read.
+        try:
+            parsed = urlparse(path)
+            parsed.port  # noqa: B018 - raises for a port that is not a number
+        except ValueError as e:
+            raise ConfigError(f"Volume '{path}' cannot be read: {e}. {form}") from e
+        if parsed.query or parsed.fragment or "?" in path or "#" in path:
+            raise ConfigError(
+                f"Volume '{path}' has a '?' or '#' in it, which a URL does not "
+                f"carry as part of a path. {form}"
+            )
+        if path != path.strip():
+            raise ConfigError(f"Volume '{path}' has whitespace around it. Remove it.")
+        return True
+    if scheme.kind is TargetKind.LOCAL:
+        if isinstance(path, str) and re.match(r"(?i)\s*ssh:/", path):
+            # `SSH://host/x`, `ssh:/host/x`: read as a relative path on this
+            # machine, which is not what was written.
+            raise ConfigError(
+                f"Volume '{path}' is not a volume on another host as written. {form}"
+            )
+        return False
+    raise ConfigError(
+        f"Volume '{path}' is not a volume: "
+        + (scheme.reason or f"a {scheme.kind.value}:// location holds backups")
+        + '. A volume is a path on this machine, or "ssh://[user@]host[:port]/path" '
+        "for a subvolume on another host."
+    )
+
+
 def _parse_volume(data: dict[str, Any], global_config: GlobalConfig) -> VolumeConfig:
     """Parse volume configuration from dict."""
     if "path" not in data:
@@ -464,17 +526,60 @@ def _parse_volume(data: dict[str, Any], global_config: GlobalConfig) -> VolumeCo
         # Auto-create snapper config with defaults if source is snapper
         snapper = SnapperSourceConfig()
 
+    path = data["path"]
+    remote = _volume_is_remote(path)
+    # What reaches a host is read for a volume that is on one. On a volume of
+    # this machine the keys are ignored, and the load says so.
+    ssh = {key: data[key] for key in _VOLUME_SSH_KEYS if key in data and remote}
+    if remote and source == "snapper":
+        raise ConfigError(
+            f"Volume '{path}' is on another host and has source = \"snapper\". "
+            "Snapper is read on the machine it runs on; a snapper volume on "
+            "another host cannot be backed up from here."
+        )
+    if remote and not isinstance(data.get("snapshot_prefix"), str):
+        raise ConfigError(
+            f"Volume '{path}' is on another host and has no snapshot_prefix. "
+            'Give it one, for example snapshot_prefix = "home-": the names of '
+            "its snapshots are not derived from a URL."
+        )
+
     snapshot_dir = data.get("snapshot_dir", global_config.snapshot_dir)
+    if (
+        remote
+        and "snapshot_dir" not in data
+        and os.path.isabs(global_config.snapshot_dir)
+    ):
+        # The global directory is a path on this machine, and its uuid a
+        # subvolume of this machine. Neither says anything about another host.
+        raise ConfigError(
+            f"Volume '{path}' is on another host and has no snapshot_dir, and "
+            f"the global snapshot_dir ({global_config.snapshot_dir}) is a path "
+            "on this machine. Give the volume a snapshot_dir of its own: a "
+            'relative one such as ".snapshots" lies below the volume on its '
+            "host, an absolute one is a directory there."
+        )
     # The global uuid belongs to the global directory: a volume that names a
     # directory of its own says for itself which subvolume that is.
     snapshot_dir_subvolume = _parse_snapshot_dir_subvolume(
         data, snapshot_dir, f"volume '{data['path']}'"
     )
     if "snapshot_dir" not in data and "snapshot_dir_subvolume" not in data:
+        # Never for a volume on another host: the global uuid goes with an
+        # absolute global directory, which that volume was refused above.
         snapshot_dir_subvolume = global_config.snapshot_dir_subvolume
 
     return VolumeConfig(
-        path=data["path"],
+        path=path,
+        ssh_sudo=ssh.get("ssh_sudo", False),
+        ssh_port=ssh.get("ssh_port", 22),
+        ssh_key=ssh.get("ssh_key"),
+        ssh_auth_sock=ssh.get("ssh_auth_sock"),
+        ssh_password_auth=ssh.get("ssh_password_auth", True),
+        ssh_host_key_policy=_validate_host_key_policy(
+            ssh.get("ssh_host_key_policy", "accept-new"), path, what="volume"
+        ),
+        skip_remote_lock=ssh.get("skip_remote_lock", False),
         # Absent -> None so the schema auto-derives from the path; an explicit
         # value (including "") is passed through and honored. None is the
         # documented sentinel here, hence the arg-type ignore.
@@ -651,6 +756,7 @@ _KNOWN_VOLUME_KEYS = {
     "snapshot_dir",
     "snapshot_dir_subvolume",
     "enabled",
+    *_VOLUME_SSH_KEYS,
 }
 _KNOWN_TARGET_KEYS = {
     "path",
@@ -729,6 +835,7 @@ def _collect_unknown_key_warnings(data: dict[str, Any]) -> list[str]:
                 continue
             label = f"volumes[{i}]"
             warnings += _unknown_keys_in(label, vol, _KNOWN_VOLUME_KEYS)
+            warnings += _ssh_keys_on_a_local_volume(label, vol)
             warnings += _unknown_keys_in(
                 f"{label}.retention", vol.get("retention", {}), _KNOWN_RETENTION_KEYS
             )
@@ -1038,9 +1145,46 @@ def _destination_identity(target: TargetConfig) -> Optional[tuple[Any, ...]]:
     return None
 
 
+def _ssh_keys_on_a_local_volume(label: str, vol: dict[str, Any]) -> list[str]:
+    """The keys that reach a host, written on a volume of this machine.
+
+    They are ignored there. A warning and not a refusal: before a volume could
+    be on another host these were unknown keys, warned about and ignored, and
+    a file that loaded goes on loading.
+    """
+    from ..core.target import TargetKind, parse_target
+
+    given = sorted(key for key in _VOLUME_SSH_KEYS if key in vol)
+    if not given or parse_target(vol.get("path")).kind is not TargetKind.LOCAL:
+        return []
+    return [
+        f"{label}: {', '.join(given)} only apply to a volume on another host "
+        '(path = "ssh://[user@]host[:port]/path") and are ignored for '
+        f"'{vol.get('path')}', a path on this machine"
+    ]
+
+
 def _same_source(a: VolumeConfig, b: VolumeConfig) -> bool:
-    """Whether two volume entries name one subvolume on this machine."""
-    return os.path.realpath(a.path) == os.path.realpath(b.path)
+    """Whether two volume entries name one subvolume.
+
+    On this machine the paths are resolved. On another host they are compared
+    as written: the host as ssh sees it, the port that will be used, the path
+    normalised. Nothing here touches the network.
+    """
+    if a.is_remote != b.is_remote:
+        return False
+    if not a.is_remote:
+        return os.path.realpath(a.path) == os.path.realpath(b.path)
+
+    def identity(volume: VolumeConfig) -> tuple[str, int, str]:
+        scheme = volume.scheme
+        return (
+            (scheme.host or "").lower(),
+            scheme.port or volume.ssh_port or 22,
+            volume.remote_path,
+        )
+
+    return identity(a) == identity(b)
 
 
 def _refuse_a_shared_destination(config: Config) -> None:

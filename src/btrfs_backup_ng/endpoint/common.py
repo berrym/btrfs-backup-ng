@@ -1614,9 +1614,17 @@ class Endpoint:
         if self.__cached_snapshots is None:
             return
         if rewrite:
+            # A raw target's snapshots carry no prefix: the name is all they
+            # have. One of them is cached as a listing of this endpoint would
+            # have it, under this endpoint's prefix; with none it could not be
+            # compared with the snapshots already here, and the sort raised.
+            own = self.config["snap_prefix"]
+            prefix = snapshot.prefix
+            if not prefix and snapshot.get_name().startswith(own):
+                prefix = own
             snapshot = __util__.Snapshot(
                 self.config["path"],
-                snapshot.prefix,
+                prefix,
                 self,
                 time_obj=snapshot.time_obj,
                 name=snapshot.get_name(),

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .. import __util__
+from ..core import remote_source
 from ..core.target import parse_target
 
 if TYPE_CHECKING:
@@ -720,6 +721,52 @@ def thread_ssh_target_config(kwargs: dict, target) -> None:
     ssh_auth_sock = getattr(target, "ssh_auth_sock", None)
     if ssh_auth_sock:
         kwargs["ssh_auth_sock"] = ssh_auth_sock
+
+
+def local_volume_path(volume, what: str) -> Path:
+    """The volume's path on this machine, for a command that works here.
+
+    The one place a volume's path becomes a local ``Path``. A volume on
+    another host is refused: resolved here, its URL is a relative path that
+    does not exist, and its path alone (``/home``) names another subvolume, the
+    one this machine has there.
+    """
+    if remote_source.is_remote(volume):
+        raise __util__.AbortError(remote_source.refusal(volume, what))
+    return Path(volume.path).resolve()
+
+
+def dry_run_snapshot_dir_problems(volume, what: str) -> list[str]:
+    """What a dry run says would refuse this volume's source."""
+    if remote_source.is_remote(volume):
+        return [remote_source.refusal(volume, what)]
+    return __util__.snapshot_dir_problems(
+        volume.snapshot_dir,
+        Path(volume.path).resolve(),
+        volume.snapshot_dir_subvolume,
+    )
+
+
+def open_remote_source(volume, endpoint_kwargs: dict) -> tuple[Any, bool]:
+    """The endpoint on a remote volume's snapshots, and whether there are any.
+
+    For a volume whose path is ``ssh://``: connected, the volume established
+    as a subvolume on its host and its snapshot directory as the one the
+    configuration names (``core.remote_source.check``). The second value is
+    False when the directory is not there yet, which a volume that was never
+    backed up is allowed; listing it would fail instead of finding nothing.
+    """
+    from .. import endpoint
+
+    kwargs = dict(endpoint_kwargs)
+    kwargs["path"] = volume.remote_snapshot_dir()
+    kwargs["snapshot_folder"] = kwargs["path"]
+    kwargs["read_only"] = True
+    thread_ssh_target_config(kwargs, volume)
+    source_endpoint = endpoint.choose_endpoint(volume.path, kwargs, source=True)
+    source_endpoint.prepare()
+    remote_source.check(source_endpoint, volume)
+    return source_endpoint, remote_source.has_snapshot_dir(source_endpoint, volume)
 
 
 def snapper_destination_options(

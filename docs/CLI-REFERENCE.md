@@ -57,6 +57,32 @@ ssh_key = "/home/user/.ssh/id_ed25519_nas"
 
 Where a command names one target, the flag is unambiguous and is accepted.
 
+A volume on another host carries the same keys on the `[[volumes]]` entry itself:
+
+```toml
+[[volumes]]
+path = "ssh://backup@db1.example.net/srv/data"
+snapshot_prefix = "db1-data-"
+ssh_key = "/home/user/.ssh/id_ed25519_db1"
+ssh_sudo = true
+```
+
+`snapshot_prefix` is required there: no name is made from a URL. `list` and
+`status` read such a volume on its host. `run`, `snapshot`, `transfer`, `prune`,
+`estimate --volume`, `migrate-history` and `restore --in-place` work on this
+machine's filesystem and refuse it: the volume is named, the command goes on
+with the other volumes and exits non-zero. `prune` refuses the whole volume,
+its targets included. `run --dry-run`, `snapshot --dry-run` and
+`transfer --dry-run` show the refusal and exit 0. `config validate` exits 2 and
+`doctor` warns: neither calls usable a volume `run` backs up nothing of.
+
+The same keys on a volume of this machine are ignored with a warning when the
+configuration is loaded. `source = "snapper"` on a volume of another host is
+refused, and so is a URL with a `?` or `#` in it or a port that is not a number.
+A volume on another host does not inherit an absolute global `snapshot_dir`,
+which is a directory of this machine, nor its `snapshot_dir_subvolume`: it
+names its own `snapshot_dir`, or the configuration is refused.
+
 Note that `--ssh-sudo` does NOT mean the same thing on every scheme: on `ssh://`
 it elevates only `btrfs`, while on `raw+ssh://` it elevates every remote command.
 See the Permissions section of the README for what each scheme needs.
