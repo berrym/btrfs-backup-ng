@@ -512,6 +512,7 @@ class SSHEndpoint(Endpoint):
             "ssh_host_key_policy",
             "lock_root",
             "transfer_stall_timeout",
+            "read_only",
         ):
             if config.get(_ssh_key) is not None:
                 self.config[_ssh_key] = config[_ssh_key]
@@ -807,8 +808,15 @@ class SSHEndpoint(Endpoint):
 
         # Now run diagnostics to detect capabilities using the actual configured path
         try:
-            diag_path = self.config.get("path", "/")
-            self._run_diagnostics(path=diag_path)
+            if self.config.get("read_only"):
+                # A source that is read: the volume is what must be there and
+                # on btrfs; its snapshot directory may not exist yet.
+                self._run_diagnostics(
+                    path=self.config.get("source") or "/", write_test=False
+                )
+            else:
+                diag_path = self.config.get("path", "/")
+                self._run_diagnostics(path=diag_path)
             logger.debug("SSH diagnostics completed")
         except Exception as e:
             logger.debug(f"SSH diagnostics failed (non-fatal): {e}")
@@ -1445,8 +1453,15 @@ class SSHEndpoint(Endpoint):
                     "SSH agent forwarding requested but SSH_AUTH_SOCK is not set. Agent forwarding will not work."
                 )
 
+    def _diagnose_after_a_failed_listing(self, path: str) -> None:
+        """Say why a listing may have failed, writing nothing to a location
+        this endpoint only reads."""
+        self._run_diagnostics(
+            path, force_refresh=True, write_test=not self.config.get("read_only")
+        )
+
     def _run_diagnostics(
-        self, path: str = "/", force_refresh: bool = False
+        self, path: str = "/", force_refresh: bool = False, write_test: bool = True
     ) -> Dict[str, bool]:
         """Run SSH and sudo diagnostics to identify potential issues.
 
@@ -1473,7 +1488,7 @@ class SSHEndpoint(Endpoint):
         """
         # Check cache first to avoid redundant testing
         current_time = time.time()
-        cache_key = f"{self.hostname}:{path}"
+        cache_key = f"{self.hostname}:{path}" + ("" if write_test else ":read")
 
         if not force_refresh and cache_key in self._diagnostics_cache:
             cached_result, cache_time = self._diagnostics_cache[cache_key]
@@ -1506,6 +1521,8 @@ class SSHEndpoint(Endpoint):
             "write_permissions": False,
             "btrfs_filesystem": False,
         }
+        if not write_test:
+            del results["write_permissions"]
 
         # Test SSH Connection
         logger.debug("Testing SSH connection...")
@@ -1604,68 +1621,74 @@ class SSHEndpoint(Endpoint):
             logger.error(f"Error checking passwordless sudo: {e}")
             logger.debug(f"Passwordless sudo exception: {e}", exc_info=True)
 
-        # Test write permissions
-        logger.debug(f"Testing write permissions to path: {path}")
-        try:
-            test_file = f"{path}/.btrfs-backup-write-test-{uuid.uuid4().hex[:8]}"
-            logger.debug(f"Testing write with test file: {test_file}")
-            result = self._exec_remote_command(["touch", test_file], check=False)
-            if result.returncode == 0:
-                self._exec_remote_command(["rm", "-f", test_file], check=False)
-                results["write_permissions"] = True
-                logger.debug(f"Path is directly writable: {path}")
-                logger.debug("Direct write test passed")
-            else:
-                logger.debug(
-                    f"Direct write failed, trying with sudo. Error: {result.stderr.decode() if result.stderr else 'None'}"
-                )
-
-                # Try with passwordless sudo first
-                result = self._exec_remote_command_with_retry(
-                    ["sudo", "-n", "touch", test_file], max_retries=2, check=False
-                )
+        # A location that is only read is not written to in order to find out
+        # whether it could be: the snapshots of a volume on another host are
+        # listed and sent, and the test file would be put among them.
+        if write_test:
+            # Test write permissions
+            logger.debug(f"Testing write permissions to path: {path}")
+            try:
+                test_file = f"{path}/.btrfs-backup-write-test-{uuid.uuid4().hex[:8]}"
+                logger.debug(f"Testing write with test file: {test_file}")
+                result = self._exec_remote_command(["touch", test_file], check=False)
                 if result.returncode == 0:
-                    self._exec_remote_command_with_retry(
-                        ["sudo", "-n", "rm", "-f", test_file],
-                        max_retries=2,
-                        check=False,
-                    )
+                    self._exec_remote_command(["rm", "-f", test_file], check=False)
                     results["write_permissions"] = True
-                    logger.debug(f"Path is writable with passwordless sudo: {path}")
-                    logger.debug("Passwordless sudo write test passed")
+                    logger.debug(f"Path is directly writable: {path}")
+                    logger.debug("Direct write test passed")
                 else:
-                    # If passwordless sudo fails, check if we have password-based sudo available
                     logger.debug(
-                        "Passwordless sudo write failed, checking if password-based sudo could work"
+                        f"Direct write failed, trying with sudo. Error: {result.stderr.decode() if result.stderr else 'None'}"
                     )
 
-                    # If ssh_sudo is enabled and we're not in passwordless mode,
-                    # assume write permissions will work with password-based sudo
-                    use_sudo = self.config.get("ssh_sudo", False)
-                    passwordless_available = results.get("passwordless_sudo", False)
-
-                    if use_sudo and not passwordless_available:
-                        # We have sudo configured but not passwordless - likely will work with password
+                    # Try with passwordless sudo first
+                    result = self._exec_remote_command_with_retry(
+                        ["sudo", "-n", "touch", test_file], max_retries=2, check=False
+                    )
+                    if result.returncode == 0:
+                        self._exec_remote_command_with_retry(
+                            ["sudo", "-n", "rm", "-f", test_file],
+                            max_retries=2,
+                            check=False,
+                        )
                         results["write_permissions"] = True
-                        logger.debug(
-                            f"Path likely writable with password-based sudo: {path}"
-                        )
-                        logger.debug(
-                            "Assuming write permissions available via password-based sudo"
-                        )
+                        logger.debug(f"Path is writable with passwordless sudo: {path}")
+                        logger.debug("Passwordless sudo write test passed")
                     else:
-                        # No sudo configuration or other issue
-                        results["write_permissions"] = False
-                        logger.error(f"Path is not writable (even with sudo): {path}")
+                        # If passwordless sudo fails, check if we have password-based sudo available
                         logger.debug(
-                            f"Sudo write failed. Error: {result.stderr.decode() if result.stderr else 'None'}"
+                            "Passwordless sudo write failed, checking if password-based sudo could work"
                         )
-                        logger.debug(
-                            "Consider enabling ssh_sudo in configuration if elevated permissions are needed"
-                        )
-        except Exception as e:
-            logger.error(f"Error checking write permissions: {e}")
-            logger.debug(f"Write permissions exception: {e}", exc_info=True)
+
+                        # If ssh_sudo is enabled and we're not in passwordless mode,
+                        # assume write permissions will work with password-based sudo
+                        use_sudo = self.config.get("ssh_sudo", False)
+                        passwordless_available = results.get("passwordless_sudo", False)
+
+                        if use_sudo and not passwordless_available:
+                            # We have sudo configured but not passwordless - likely will work with password
+                            results["write_permissions"] = True
+                            logger.debug(
+                                f"Path likely writable with password-based sudo: {path}"
+                            )
+                            logger.debug(
+                                "Assuming write permissions available via password-based sudo"
+                            )
+                        else:
+                            # No sudo configuration or other issue
+                            results["write_permissions"] = False
+                            logger.error(
+                                f"Path is not writable (even with sudo): {path}"
+                            )
+                            logger.debug(
+                                f"Sudo write failed. Error: {result.stderr.decode() if result.stderr else 'None'}"
+                            )
+                            logger.debug(
+                                "Consider enabling ssh_sudo in configuration if elevated permissions are needed"
+                            )
+            except Exception as e:
+                logger.error(f"Error checking write permissions: {e}")
+                logger.debug(f"Write permissions exception: {e}", exc_info=True)
 
         # Test if filesystem is btrfs
         logger.debug(f"Testing filesystem type for path: {path}")
@@ -1713,7 +1736,7 @@ class SSHEndpoint(Endpoint):
             if not results["sudo_btrfs"]:
                 self._show_sudoers_fix_instructions()
 
-            if not results["write_permissions"]:
+            if not results.get("write_permissions", True):
                 logger.info("\nTo fix write permissions:")
                 logger.info(
                     f"Ensure that user '{self.config.get('username')}' has write permission to {path}"
@@ -2855,7 +2878,7 @@ print(json.dumps(result))
                     logger.info(
                         f"   Example sudoers entry: {self.config.get('username')} ALL=(ALL) NOPASSWD: /usr/bin/btrfs"
                     )
-                    self._run_diagnostics(path, force_refresh=True)
+                    self._diagnose_after_a_failed_listing(path)
 
                 # An enumeration that FAILED is not an empty target. Returning []
                 # here reported "No snapshots found" with exit 0 for a location
@@ -2893,7 +2916,7 @@ print(json.dumps(result))
             # the same commands and repeat it, so they run only for a failure
             # they could explain.
             if not isinstance(e, __util__.AbortError):
-                self._run_diagnostics(path, force_refresh=True)
+                self._diagnose_after_a_failed_listing(path)
             # Same reasoning as above: an exception means we do not know what is
             # there, which must never be presented as "nothing is there".
             raise RuntimeError(

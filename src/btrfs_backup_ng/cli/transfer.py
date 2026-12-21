@@ -3,11 +3,11 @@
 import argparse
 import logging
 import time
-from pathlib import Path
 
 from .. import __util__, endpoint
 from ..__logger__ import add_file_handler, create_logger
 from ..config import ConfigError, find_config_file, load_config
+from ..core import remote_source
 from ..core.operations import sync_snapshots
 from .common import (
     report_no_transfers_ran,
@@ -16,6 +16,8 @@ from .common import (
     report_transfer_outcome,
     apply_config_verbosity,
     btrfs_debug_enabled,
+    dry_run_snapshot_dir_problems,
+    local_volume_path,
     resolve_snapshot_dir,
     assert_target_mounted,
     get_log_level,
@@ -92,11 +94,7 @@ def execute_transfer(args: argparse.Namespace) -> int:
         for volume in volumes:
             print(f"Volume: {volume.path}")
             if not volume.is_snapper_source():
-                for problem in __util__.snapshot_dir_problems(
-                    volume.snapshot_dir,
-                    Path(volume.path).resolve(),
-                    volume.snapshot_dir_subvolume,
-                ):
+                for problem in dry_run_snapshot_dir_problems(volume, "`transfer`"):
                     print(f"  WOULD BE REFUSED -- {problem}")
             if volume.targets:
                 print("  Would transfer to:")
@@ -122,7 +120,7 @@ def execute_transfer(args: argparse.Namespace) -> int:
     for volume in volumes:
         logger.info("Volume: %s", volume.path)
 
-        if not volume.targets:
+        if not volume.targets and not remote_source.is_remote(volume):
             logger.warning("  No targets configured, skipping")
             continue
 
@@ -138,7 +136,7 @@ def execute_transfer(args: argparse.Namespace) -> int:
             }
 
             # Prepare source endpoint
-            source_path = Path(volume.path).resolve()
+            source_path = local_volume_path(volume, "`transfer`")
 
             # ONE resolution for every command (resolve_snapshot_dir), so
             # this command reads exactly the directory run/snapshot write. A

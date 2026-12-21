@@ -53,6 +53,8 @@ from .common import (
     thread_raw_encryption,
     thread_ssh_target_config,
     btrfs_debug_enabled,
+    dry_run_snapshot_dir_problems,
+    local_volume_path,
     create_snapshot_dir,
 )
 from .prune import (
@@ -439,11 +441,7 @@ def _dry_run(config: Config) -> int:
             print("  Source: native")
             print(f"  Snapshot prefix: {volume.snapshot_prefix}")
             print(f"  Snapshot dir: {volume.snapshot_dir}")
-            for problem in __util__.snapshot_dir_problems(
-                volume.snapshot_dir,
-                Path(volume.path).resolve(),
-                volume.snapshot_dir_subvolume,
-            ):
+            for problem in dry_run_snapshot_dir_problems(volume, "`run`"):
                 print(f"  Snapshot dir: WOULD BE REFUSED -- {problem}")
 
             # The source policy, not the volume's: reporting the volume policy
@@ -542,7 +540,7 @@ def _backup_volume(
 
     # Prepare source endpoint
     try:
-        source_path = Path(volume.path).resolve()
+        source_path = local_volume_path(volume, "`run`")
 
         # Set up snapshot directory. The source and an absolute snapshot_dir
         # must already exist; only what lies below them is created. See

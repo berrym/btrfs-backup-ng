@@ -3,7 +3,6 @@
 import argparse
 import logging
 import time
-from pathlib import Path
 
 from .. import __util__, endpoint
 from ..__logger__ import add_file_handler, create_logger
@@ -11,6 +10,8 @@ from ..config import ConfigError, find_config_file, load_config
 from .common import (
     apply_config_verbosity,
     btrfs_debug_enabled,
+    dry_run_snapshot_dir_problems,
+    local_volume_path,
     create_snapshot_dir,
     get_log_level,
     get_timestamp_format,
@@ -83,11 +84,7 @@ def execute_snapshot(args: argparse.Namespace) -> int:
         for volume in volumes:
             prefix = volume.snapshot_prefix
             print(f"  {volume.path} (prefix: {prefix})")
-            for problem in __util__.snapshot_dir_problems(
-                volume.snapshot_dir,
-                Path(volume.path).resolve(),
-                volume.snapshot_dir_subvolume,
-            ):
+            for problem in dry_run_snapshot_dir_problems(volume, "`snapshot`"):
                 print(f"    WOULD BE REFUSED -- {problem}")
         return 0
 
@@ -111,7 +108,7 @@ def execute_snapshot(args: argparse.Namespace) -> int:
             }
 
             # Prepare source endpoint
-            source_path = Path(volume.path).resolve()
+            source_path = local_volume_path(volume, "`snapshot`")
 
             # The source and an absolute snapshot_dir must already exist; only
             # what lies below them is created. See create_snapshot_dir.

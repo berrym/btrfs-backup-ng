@@ -616,6 +616,23 @@ daily = 14
 weekly = 8
 ```
 
+### A Volume on Another Host
+
+A volume's `path` may name a subvolume on another host:
+
+```toml
+[[volumes]]
+path = "ssh://backup@db1.example.net/srv/data"
+snapshot_prefix = "db1-data-"     # required: no name is made from a URL
+ssh_sudo = true                   # btrfs runs under sudo on that host
+# ssh_port, ssh_key, ssh_auth_sock, ssh_password_auth, ssh_host_key_policy
+# and skip_remote_lock mean what they mean on a target
+```
+
+Its snapshots are on that host too: a relative `snapshot_dir` lies below the volume there, an absolute one is a directory that must exist there and holds a directory named after the volume, and `snapshot_dir_subvolume` is checked against the subvolume on that host. An absolute global `snapshot_dir` is a directory of this machine and is not inherited, nor is its `snapshot_dir_subvolume`: the volume names its own `snapshot_dir`, or the configuration is refused. Nothing about such a volume is read from this machine's filesystem, where the same path is another subvolume. Whether a mount point on that host has its filesystem mounted is known only through `snapshot_dir_subvolume`; set it for an absolute `snapshot_dir` that is mounted separately.
+
+`list` and `status` read a volume on another host. The commands that work on this machine's filesystem refuse it, say so, and go on with the other volumes: `run`, `snapshot`, `transfer`, `prune` and `estimate --volume`; `migrate-history` and `restore --in-place`, which mount the filesystem here. `prune` refuses the whole volume, its targets included. A snapper volume on another host is refused when the configuration is loaded, since snapper is read where it runs. `config validate` and `doctor` do not examine it and do not call it usable: `validate` exits 2, `doctor` warns. `restore --volume ... --to DIR` restores its backups to this machine as for any volume.
+
 ### Keeping Snapshots Outside the Volume
 
 With the default `snapshot_dir = ".snapshots"` the snapshots of `/home` are inside `/home`. They go wherever it goes: replace the live subvolume with a restored one, and its history leaves with the old one. An absolute `snapshot_dir` on a subvolume of its own keeps them apart:

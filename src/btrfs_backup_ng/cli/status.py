@@ -2,18 +2,20 @@
 
 import argparse
 import logging
-from pathlib import Path
 
 from .. import endpoint
 from ..__logger__ import create_logger
 from ..config import ConfigError, find_config_file, load_config
 from ..transaction import get_transaction_stats, read_transaction_log
 
+from ..core import remote_source
 from .common import (
     apply_config_verbosity,
     btrfs_debug_enabled,
     get_log_level,
     get_timestamp_format,
+    local_volume_path,
+    open_remote_source,
     resolve_snapshot_dir,
     thread_ssh_target_config,
 )
@@ -108,31 +110,40 @@ def execute_status(args: argparse.Namespace) -> int:
         last_snapshot = None
 
         try:
-            source_path = Path(volume.path).resolve()
+            source_endpoint = None
+            if remote_source.is_remote(volume):
+                # A volume on another host: asked there, never of this
+                # machine's filesystem, where the same path is another volume.
+                source_endpoint, there = open_remote_source(volume, endpoint_kwargs)
+                if not there:
+                    source_endpoint = None
+            else:
+                source_path = local_volume_path(volume, "`status`")
 
-            # ONE resolution for every command (resolve_snapshot_dir), so
-            # this command reads exactly the directory run/snapshot write. A
-            # missing absolute base is refused there with the mount diagnosis
-            # instead of the generic warning below.
-            # A refusal makes the source an error; the targets are still shown.
-            full_snapshot_dir = resolve_snapshot_dir(
-                volume.snapshot_dir,
-                source_path,
-                subvolume=volume.snapshot_dir_subvolume,
-            )
-
-            if full_snapshot_dir.exists():
-                source_kwargs = dict(endpoint_kwargs)
-                source_kwargs["path"] = full_snapshot_dir
-                source_kwargs["snapshot_folder"] = str(full_snapshot_dir)
-
-                source_endpoint = endpoint.choose_endpoint(
-                    str(source_path),
-                    source_kwargs,
-                    source=True,
+                # ONE resolution for every command (resolve_snapshot_dir), so
+                # this command reads exactly the directory run/snapshot write. A
+                # missing absolute base is refused there with the mount diagnosis
+                # instead of the generic warning below.
+                # A refusal makes the source an error; the targets are still shown.
+                full_snapshot_dir = resolve_snapshot_dir(
+                    volume.snapshot_dir,
+                    source_path,
+                    subvolume=volume.snapshot_dir_subvolume,
                 )
-                source_endpoint.prepare()
 
+                if full_snapshot_dir.exists():
+                    source_kwargs = dict(endpoint_kwargs)
+                    source_kwargs["path"] = full_snapshot_dir
+                    source_kwargs["snapshot_folder"] = str(full_snapshot_dir)
+
+                    source_endpoint = endpoint.choose_endpoint(
+                        str(source_path),
+                        source_kwargs,
+                        source=True,
+                    )
+                    source_endpoint.prepare()
+
+            if source_endpoint is not None:
                 snapshots = source_endpoint.list_snapshots()
                 source_count = len(snapshots)
 

@@ -6,10 +6,10 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Any, Literal
 
 from .. import __util__, endpoint, lifecycle
+from ..core import remote_source
 from ..__logger__ import add_file_handler, create_logger
 from ..config import Config, ConfigError, find_config_file, load_config
 from ..notifications import (
@@ -30,6 +30,7 @@ from ..retention import (
 from .common import (
     apply_config_verbosity,
     btrfs_debug_enabled,
+    local_volume_path,
     resolve_snapshot_dir,
     assert_target_mounted,
     get_log_level,
@@ -776,6 +777,16 @@ def execute_prune(args: argparse.Namespace) -> int:
         volume_had_errors = False
         volumes_processed += 1
 
+        if remote_source.is_remote(volume):
+            # Refused whole, before anything of it is opened. Its targets are
+            # pruned by this same command, so going on to them would delete
+            # backups under a message that says nothing was changed.
+            said = remote_source.refusal(volume, "`prune`")
+            logger.error("  %s", said)
+            error_messages.append(f"Source {volume.path}: {said}")
+            volumes_failed += 1
+            continue
+
         if volume.is_snapper_source():
             # A snapper volume's destinations hold numbered slots, not
             # prefix-named snapshots: the native listing below finds nothing
@@ -825,7 +836,7 @@ def execute_prune(args: argparse.Namespace) -> int:
         else:
             # Prune source snapshots
             try:
-                source_path = Path(volume.path).resolve()
+                source_path = local_volume_path(volume, "`prune`")
 
                 # ONE resolution for every command (resolve_snapshot_dir), so
                 # this command reads exactly the directory run/snapshot write. A

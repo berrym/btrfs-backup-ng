@@ -4,7 +4,10 @@ Defines the structure for TOML configuration with sensible defaults.
 """
 
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from ..core.target import TargetScheme
 
 
 @dataclass
@@ -332,6 +335,15 @@ class VolumeConfig:
     """
 
     path: str
+    # A volume on another host, path = "ssh://[user@]host[:port]/path", is
+    # reached with these, which mean what they mean on a target.
+    ssh_sudo: bool = False
+    ssh_port: int = 22
+    ssh_key: Optional[str] = None
+    ssh_auth_sock: Optional[str] = None
+    ssh_password_auth: bool = True
+    ssh_host_key_policy: str = "accept-new"
+    skip_remote_lock: bool = False
     # Defaults to None so __post_init__ can distinguish "unset" (auto-derive from
     # path) from an explicit "" (bare-timestamp names). Always a concrete str after
     # __post_init__, so it is typed str for consumers.
@@ -355,6 +367,14 @@ class VolumeConfig:
         # empty string is a valid, intentional choice (bare-timestamp names) and
         # must be preserved.
         if self.snapshot_prefix is None:
+            if self.is_remote:
+                # Nothing readable comes of a URL, and the name of every
+                # snapshot is not to be an accident of how a host was written.
+                raise ValueError(
+                    f"Volume {self.path} is on another host and has no "
+                    "snapshot_prefix. Give it one, for example "
+                    'snapshot_prefix = "home-".'
+                )
             # /home -> home-, /var/log -> var-log- (trailing dash for readable snapshot names)
             base = self.path.strip("/").replace("/", "-") or "root"
             self.snapshot_prefix = base + "-"
@@ -362,6 +382,54 @@ class VolumeConfig:
     def is_snapper_source(self) -> bool:
         """Check if this volume uses snapper as its snapshot source."""
         return self.source == "snapper"
+
+    @property
+    def scheme(self) -> "TargetScheme":
+        """What the volume's path is: a local path, or a host and a path there."""
+        from ..core.target import parse_target
+
+        return parse_target(self.path)
+
+    @property
+    def is_remote(self) -> bool:
+        """Whether the volume is on another host, reached over ssh."""
+        from ..core.target import TargetKind
+
+        return self.scheme.kind is TargetKind.SSH
+
+    @property
+    def remote_path(self) -> str:
+        """The volume's path on its host, written one way.
+
+        ``ssh://host//srv/data/`` and ``ssh://host/srv/data`` are one
+        subvolume. POSIX lets a path that starts with exactly two slashes mean
+        something else, so normpath keeps them; no host this reaches does.
+        """
+        import posixpath
+
+        if not self.is_remote:
+            raise ValueError(f"{self.path} is not a volume on another host")
+        return posixpath.normpath("/" + self.scheme.path.lstrip("/"))
+
+    def remote_snapshot_dir(self) -> str:
+        """Where a remote volume's snapshots are, as a path on its host.
+
+        The rule a local volume follows, applied to names alone: a relative
+        snapshot_dir lies below the volume, an absolute one holds a directory
+        named after the volume.
+        Nothing on this machine is asked; a path that exists here too says
+        nothing about the other host.
+        """
+        import posixpath
+
+        base = self.remote_path
+        if posixpath.isabs(self.snapshot_dir):
+            # One directory per volume below an absolute snapshot_dir, named
+            # after the volume: what a local volume gets.
+            return posixpath.normpath(
+                posixpath.join(self.snapshot_dir, posixpath.basename(base))
+            )
+        return posixpath.normpath(posixpath.join(base, self.snapshot_dir))
 
 
 @dataclass

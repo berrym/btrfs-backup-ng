@@ -32,6 +32,7 @@ from ..core.space import (
 from .common import (
     apply_config_verbosity,
     apply_configured_verbosity,
+    local_volume_path,
     resolve_snapshot_dir,
     get_fs_checks_mode,
     get_log_level,
@@ -144,8 +145,8 @@ def _estimate_from_config(args: argparse.Namespace, volume_path: str) -> int:
     # BASE directory while the transfer reads <base>/<source name>. Measured
     # on one config: `list` showed 2 source snapshots where `estimate`
     # reported snapshot_count 0 and 0 bytes.
-    source_path = Path(volume.path).resolve()
     try:
+        source_path = local_volume_path(volume, "`estimate --volume`")
         snapshot_dir = resolve_snapshot_dir(
             volume.snapshot_dir, source_path, subvolume=volume.snapshot_dir_subvolume
         )
