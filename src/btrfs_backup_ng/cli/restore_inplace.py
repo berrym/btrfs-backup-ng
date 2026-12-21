@@ -19,6 +19,7 @@ from typing import Any
 from .. import __util__
 from ..config import Config, ConfigError, find_config_file, load_config
 from ..config.schema import VolumeConfig
+from ..core import remote_source
 from ..core.inplace import DONE, STAGED, Host, InPlace, InPlaceRefused, Outcome
 from ..core.layout import received_name_of
 from ..core.restore import RestoreError, _select_targets, restore_snapshots
@@ -138,6 +139,9 @@ def _volume(config: Config, path: str) -> VolumeConfig:
             + (", ".join(v.path for v in config.get_enabled_volumes()) or "none")
             + f". {NOTHING}"
         )
+    for volume in found:
+        if remote_source.is_remote(volume):
+            raise InPlaceRefused(remote_source.refusal(volume, "`restore --in-place`"))
     if any(v.is_snapper_source() for v in found):
         raise InPlaceRefused(
             f"{path} is managed by snapper, which has its own rollback. {NOTHING}"

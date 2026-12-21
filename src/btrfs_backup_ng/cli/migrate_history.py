@@ -14,6 +14,7 @@ from .. import __util__
 from ..__logger__ import create_logger
 from ..config import Config, ConfigError, find_config_file, load_config
 from ..config.schema import VolumeConfig
+from ..core import remote_source
 from ..core.migrate import (
     HistoryMigration,
     MigrationRefused,
@@ -120,6 +121,9 @@ def _configured_volumes(config: Config, path: str) -> list[VolumeConfig]:
             f"Volume {path} is not in the configuration. Its volumes are: "
             + (", ".join(v.path for v in config.volumes) or "none")
         )
+    for volume in found:
+        if remote_source.is_remote(volume):
+            raise MigrationRefused(remote_source.refusal(volume, "`migrate-history`"))
     native = [v for v in found if not v.is_snapper_source()]
     if not native:
         raise MigrationRefused(
@@ -189,6 +193,9 @@ def _destination(to: str | None, volumes: list[VolumeConfig], removing: bool) ->
 def _refuse_a_shared_directory(config: Config, volume: Path, directory: Path) -> None:
     """Two volumes called the same would keep their snapshots in one directory."""
     for other in config.volumes:
+        if remote_source.is_remote(other):
+            # Its directory is on its host, whatever it is called.
+            continue
         theirs = Path(other.snapshot_dir)
         source = Path(other.path).resolve()
         if source == volume or other.is_snapper_source():

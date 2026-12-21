@@ -21,6 +21,7 @@ from ..__util__ import (
     toml_str,
 )
 from ..config.loader import generate_example_config, get_default_config_path
+from ..core import remote_source
 from .common import _MEMORY_BACKED_FILESYSTEMS, get_log_level
 from .wizard_utils import (
     console,
@@ -432,6 +433,8 @@ def _generate_config_from_wizard(config_data: dict[str, Any]) -> str:
                 lines.append(
                     f"snapshot_prefix = {_toml_str(volume['snapshot_prefix'])}"
                 )
+            if volume.get("snapshot_dir") is not None:
+                lines.append(f"snapshot_dir = {_toml_str(volume['snapshot_dir'])}")
 
         for target in volume.get("targets", []):
             lines.extend(
@@ -1168,8 +1171,29 @@ def _run_interactive_wizard() -> WizardConfig:
                 continue
             break
 
-        if config_data["snapshot_dir_subvolume"]:
-            paths = [*(v["path"] for v in volumes), volume_path]
+        from ..core.target import TargetKind, parse_target
+
+        from ..config.loader import _volume_is_remote
+
+        try:
+            # The loader's own reading, so nothing is written that it refuses.
+            on_another_host = _volume_is_remote(volume_path)
+        except ConfigError as e:
+            console.print(f"  [yellow]{escape(str(e))}[/yellow]")
+            continue
+        volume_scheme = parse_target(volume_path)
+
+        # Asked of this machine's filesystem, so only for a volume that is on
+        # it: the same path on another host is another subvolume.
+        if config_data["snapshot_dir_subvolume"] and not on_another_host:
+            paths = [
+                *(
+                    v["path"]
+                    for v in volumes
+                    if parse_target(v["path"]).kind is TargetKind.LOCAL
+                ),
+                volume_path,
+            ]
             conflict = _snapshot_dir_conflict(config_data["snapshot_dir"], paths)
             if conflict is not None:
                 console.print(
@@ -1178,8 +1202,10 @@ def _run_interactive_wizard() -> WizardConfig:
                 )
                 _prompt_snapshot_dir(config_data, paths)
 
-        # Generate default prefix from path (with trailing dash for readable snapshot names)
-        default_prefix = (Path(volume_path).name or "root") + "-"
+        # Generate default prefix from path (with trailing dash for readable
+        # snapshot names). For a volume on another host, from the path there.
+        named_by = volume_scheme.path if on_another_host else volume_path
+        default_prefix = (Path(named_by).name or "root") + "-"
         snapshot_prefix = prompt_snapshot_prefix(default_prefix)
 
         volume: dict[str, Any] = {
@@ -1187,6 +1213,15 @@ def _run_interactive_wizard() -> WizardConfig:
             "snapshot_prefix": snapshot_prefix,
             "targets": [],
         }
+        if on_another_host and os.path.isabs(str(config_data["snapshot_dir"])):
+            # The global directory is a path on this machine. A volume on
+            # another host names its own; an existing file's is carried over.
+            volume["snapshot_dir"] = ".snapshots"
+            console.print(
+                f"  [dim]{escape(config_data['snapshot_dir'])} is a directory on "
+                "this machine; this volume's snapshots are kept in .snapshots "
+                'below it on its host (snapshot_dir = ".snapshots").[/dim]'
+            )
         volume_index = len(volumes)
         asked.volume(volume_index, "path", "snapshot_prefix")
 
@@ -1267,6 +1302,14 @@ def _volume_readiness_problems(volume: Any) -> list[str]:
     """
     from .. import __util__
 
+    if remote_source.is_remote(volume):
+        # Nothing on this machine says anything about it, and `validate`
+        # opens no connection. What is known is what `run` will do with it.
+        return [
+            f"{volume.path} is a volume on another host. {remote_source.READABLE}; "
+            "`run`, `snapshot`, `transfer` and `prune` refuse it and back up "
+            "nothing of it."
+        ]
     try:
         return __util__.backup_volume_problems(
             str(volume.path),

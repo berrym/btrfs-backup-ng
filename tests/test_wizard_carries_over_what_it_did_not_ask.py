@@ -51,6 +51,7 @@ from btrfs_backup_ng.detection import (
 
 SSH = "ssh://backup@nas:/backups/home"
 RAW_SSH = "raw+ssh://backup@nas:/raw/home"
+FAR = "ssh://backup@far.example.net/srv/data"
 SNAPS_UUID = "8ed242d9-c759-8e43-8ff2-166731697e63"
 
 #: Every key the loader knows, set to a non-default value. A key added to the
@@ -168,6 +169,21 @@ snapshot_prefix = "home2-"
 path = "/backup/home-second"
 openssl_cipher = "aes-128-cbc"
 encrypt = "none"
+
+[[volumes]]
+path = "{FAR}"
+snapshot_prefix = "far-"
+snapshot_dir = ".far-snaps"
+ssh_sudo = true
+ssh_port = 2200
+ssh_key = "/root/.ssh/far_key"
+ssh_auth_sock = "/run/far-agent.sock"
+ssh_password_auth = false
+skip_remote_lock = true
+ssh_host_key_policy = "strict"
+
+[[volumes.targets]]
+path = "/backup/far"
 """
 
 
@@ -433,10 +449,14 @@ class TestTheInitWizard:
         path.write_text(existing)
         responder.install(monkeypatch)
         monkeypatch.setattr(config_cmd.sys.stdin, "isatty", lambda: True)
-        prefixes = iter(["home-", "root-", "home2-"])
-        monkeypatch.setattr(
-            config_cmd, "prompt_snapshot_prefix", lambda d: next(prefixes)
-        )
+        prefixes = iter(["home-", "root-", "home2-", "far-", "new-"])
+        self.offered = []
+
+        def prefix(default):
+            self.offered.append(default)
+            return next(prefixes)
+
+        monkeypatch.setattr(config_cmd, "prompt_snapshot_prefix", prefix)
         self.reports = []
         monkeypatch.setattr(config_cmd, "_show_carry_over", self.reports.append)
         monkeypatch.setattr(
@@ -574,7 +594,7 @@ class TestTheInitWizard:
             HTTP_method="PUT",
             Notify_on_success=True,
             Notify_on_failure=[True, False],
-            Volume_path=["/home", "/", "/home", ""],
+            Volume_path=["/home", "/", "/home", FAR, ""],
             Target_path=[
                 "/backup/home",
                 SSH,
@@ -583,6 +603,8 @@ class TestTheInitWizard:
                 "/mnt/backup/root",
                 "",
                 "/backup/home-second",
+                "",
+                "/backup/far",
                 "",
             ],
             Add_another_target=True,
@@ -596,6 +618,43 @@ class TestTheInitWizard:
         )
         answers.update(extra)
         return Responder(**answers)
+
+    def test_a_new_volume_on_another_host_names_its_own_snapshot_directory(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """The global /snaps is a directory of this machine, and the loader
+        refuses a volume of another host that would inherit it. The wizard
+        writes a file that loads; a URL the loader refuses is asked again."""
+        new = "ssh://backup@new.example.net/srv/new"
+        answers = self._answers(tmp_path)
+        answers.answers["Volume path"] = [
+            "/home",
+            "/",
+            "/home",
+            FAR,
+            "ssh://new.example.net",
+            new,
+            "",
+        ]
+        answers.answers["Target path"] = [
+            *answers.answers["Target path"],
+            "/backup/new",
+            "",
+        ]
+        path = self._run(tmp_path, monkeypatch, answers, EVERY_KEY)
+        after = _load(tmp_path, "after.toml", path.read_text())
+        assert [v.path for v in after.volumes] == ["/home", "/", "/home", FAR, new]
+        added = after.volumes[4]
+        assert (added.snapshot_dir, added.snapshot_dir_subvolume) == (
+            ".snapshots",
+            None,
+        )
+        assert added.remote_snapshot_dir() == "/srv/new/.snapshots"
+        assert added.snapshot_prefix == "new-"
+        # What the existing file says of the other one is kept over it.
+        assert after.volumes[3].snapshot_dir == ".far-snaps"
+        said = " ".join(capsys.readouterr().out.split())
+        assert "does not name a host and an absolute path" in said
 
     def test_the_same_answers_leave_the_configuration_unchanged(
         self, tmp_path, monkeypatch
@@ -614,8 +673,20 @@ class TestTheInitWizard:
         assert after.volumes[1].source == "snapper"
         assert after.volumes[1].snapper is not None
         assert after.volumes[1].snapper.config_name == "root"
-        assert [v.path for v in after.volumes] == ["/home", "/", "/home"]
+        assert [v.path for v in after.volumes] == ["/home", "/", "/home", FAR]
         assert after.volumes[2].targets[0].openssl_cipher == "aes-128-cbc"
+        # The volume on another host was re-entered by its URL, and what
+        # reaches it was not asked about: kept.
+        # The prefix offered for it comes from the path on its host.
+        assert self.offered == ["home-", "root-", "home-", "data-"]
+        far = after.volumes[3]
+        assert (far.is_remote, far.snapshot_prefix) == (True, "far-")
+        assert (far.ssh_sudo, far.ssh_port, far.ssh_key) == (
+            True,
+            2200,
+            "/root/.ssh/far_key",
+        )
+        assert far.ssh_host_key_policy == "strict" and far.skip_remote_lock
 
     def test_a_changed_answer_wins_and_is_reported(self, tmp_path, monkeypatch):
         responder = self._answers(tmp_path, Max_parallel_volumes=2, Use_sudo=False)
@@ -705,10 +776,14 @@ class TestCarryOverDirectly:
         assert first["snapshot_dir"] == ".snaps-home"
         assert second["targets"][0]["openssl_cipher"] == "aes-128-cbc"
         assert "snapshot_dir" not in second
-        # The first /home's two remote targets are not in the new
-        # configuration and are named; nothing of the second /home is.
-        assert len(report.removed) == 2
-        assert all("of volume /home" in line for line in report.removed)
+        # The first /home's two remote targets and the volume on another
+        # host are not in the new configuration and are named; nothing of the
+        # second /home is.
+        assert len(report.removed) == 3
+        assert [line for line in report.removed if "of volume /home" in line] == (
+            report.removed[:2]
+        )
+        assert report.removed[2].startswith(f"volume {FAR} and its 1 target")
 
     def test_an_unasked_default_the_wizard_wrote_is_overridden(self, tmp_path):
         """The generator writes defaults for keys the detection wizard never
