@@ -57,14 +57,23 @@ ssh_key = "/home/user/.ssh/id_ed25519_db1"
 ssh_sudo = true
 ```
 
-`snapshot_prefix` is required there: no name is made from a URL. `list` and
-`status` read such a volume on its host. `run`, `snapshot`, `transfer`, `prune`,
-`estimate --volume`, `migrate-history` and `restore --in-place` work on this
-machine's filesystem and refuse it: the volume is named, the command goes on
-with the other volumes and exits non-zero. `prune` refuses the whole volume,
-its targets included. `run --dry-run`, `snapshot --dry-run` and
-`transfer --dry-run` show the refusal and exit 0. `config validate` exits 2 and
-`doctor` warns: neither calls usable a volume `run` backs up nothing of.
+`snapshot_prefix` is required there: no name is made from a URL. `run`,
+`snapshot`, `transfer`, `prune`, `estimate --volume`, `list` and `status` work
+on such a volume over ssh: the snapshot is taken on its host, sent from there
+and pruned there. Its targets are a local btrfs directory, `raw://` and
+`raw+ssh://`; a target that is `ssh://` is refused for it by name, the other
+targets are served, and the command exits non-zero. `run --dry-run` and
+`transfer --dry-run` show that refusal and exit 0; a dry run opens no
+connection. `migrate-history` and `restore --in-place` work on this machine's
+filesystem and refuse the volume by name.
+
+The snapshot directory on that host is created only below the volume, or below
+an absolute `snapshot_dir` that exists, by the account that connects. The pins
+of its snapshots are kept in `.btrfs-backup-ng.locks` inside it and outlive the
+run. A run refuses before it takes a snapshot when that account can neither
+create the snapshot directory nor write the lock directory, and names the
+commands that fix it. `config validate` opens no connection and lists such
+volumes as not examined; `doctor` asks the host.
 
 The same keys on a volume of this machine are ignored with a warning when the
 configuration is loaded. `source = "snapper"` on a volume of another host is

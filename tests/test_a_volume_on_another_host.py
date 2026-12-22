@@ -8,8 +8,9 @@ the other.
 
 So the configuration says which host and how it is reached, every question is
 put to that host, and a command that works on this machine's filesystem
-refuses such a volume in plain words and goes on with the others. ``list`` and
-``status`` read it.
+refuses such a volume in plain words and goes on with the others. The commands
+that back it up open it on its host
+(``tests/test_backing_up_a_volume_on_another_host.py``).
 """
 
 from __future__ import annotations
@@ -643,13 +644,19 @@ class TestCommandsThatWorkOnThisMachine:
             common.local_volume_path(_far(), "`run`")
         said = str(e.value)
         assert FAR in said and "`run` works on this machine's filesystem only" in said
-        assert "`list` and `status` read it" in said
+        assert "`prune`, `estimate`, `list` and `status` work on it over ssh" in said
         local = VolumeConfig(path=str(tmp_path))
         assert common.local_volume_path(local, "`run`") == tmp_path.resolve()
 
-    def test_a_dry_run_says_it_would_be_refused(self):
-        (problem,) = common.dry_run_snapshot_dir_problems(_far(), "`snapshot`")
-        assert "`snapshot` works on this machine's filesystem only" in problem
+    def test_a_dry_run_asks_nothing_of_this_machine_about_it(self, monkeypatch):
+        """It opens no connection either: nothing is known, and nothing is
+        said to be wrong."""
+
+        def forbidden(*a, **k):
+            raise AssertionError("a path on another host was examined here")
+
+        monkeypatch.setattr(__util__, "snapshot_dir_problems", forbidden)
+        assert common.dry_run_snapshot_dir_problems(_far(), "`snapshot`") == []
 
     def test_no_command_resolves_a_volume_path_by_itself(self):
         """A new site that handed a volume's path to this machine's
@@ -728,76 +735,230 @@ class TestCommandsThatWorkOnThisMachine:
                         assert asked < used, where
         assert found == allowed, sorted(found ^ allowed)
 
-    @pytest.mark.parametrize(
-        "argv, what",
-        [
-            (["snapshot"], "snapshot"),
-            (["transfer"], "transfer"),
-            (["prune"], "prune"),
-            (["estimate", "--volume", FAR], "estimate --volume"),
-        ],
-    )
-    def test_it_is_refused_and_the_command_fails(self, tmp_path, argv, what):
-        config = _config(
-            tmp_path,
-            f'path = "{FAR}"\nsnapshot_prefix = "far-"',
-            f'[[volumes.targets]]\npath = "{tmp_path}"\n',
-        )
-        rc, said = _command("-c", str(config), *argv)
-        assert rc == 1, said
-        assert f"`{what}` works on this machine's filesystem only" in said
-        assert "Nothing was changed." in said
-        # Its targets are not opened either: `prune` prunes those as well.
-        assert sorted(p.name for p in tmp_path.iterdir()) == ["config.toml"]
+    def _opened(self, monkeypatch, module, *, present=True, snapshots=("far-1",)):
+        """The module's way to a volume on another host, replaced by a source
+        that records what is done with it; this machine's way forbidden."""
+        seen = SimpleNamespace(opened=[], snapshots=0)
 
-    def test_transfer_refuses_it_with_no_target_to_send_to(self, tmp_path):
-        """A local volume without targets is skipped; this one is refused,
-        whatever it has."""
+        class Source:
+            config = {"path": "/srv/data/.snapshots"}
+
+            def snapshot(self):
+                seen.snapshots += 1
+                return "far-new"
+
+            def list_snapshots(self):
+                return [SimpleNamespace(get_name=lambda n=n: n) for n in snapshots]
+
+        def open_remote(volume, kwargs, **how):
+            seen.opened.append((volume.path, kwargs["snap_prefix"], how))
+            return Source(), present
+
+        def forbidden(*a, **k):
+            raise AssertionError("a volume on another host was resolved here")
+
+        monkeypatch.setattr(module, "open_remote_source", open_remote)
+        monkeypatch.setattr(module, "local_volume_path", forbidden)
+        for name in ("create_snapshot_dir", "resolve_snapshot_dir"):
+            if hasattr(module, name):
+                monkeypatch.setattr(module, name, forbidden)
+        return seen
+
+    @staticmethod
+    def _said(caplog, capsys) -> str:
+        captured = capsys.readouterr()
+        return " ".join((caplog.text + captured.err + captured.out).split())
+
+    def test_snapshot_takes_one_on_its_host(self, tmp_path, monkeypatch):
+        from btrfs_backup_ng.cli import snapshot as command
+
+        seen = self._opened(monkeypatch, command)
         config = _config(tmp_path, f'path = "{FAR}"\nsnapshot_prefix = "far-"')
-        rc, said = _command("-c", str(config), "transfer")
-        assert rc == 1, said
-        assert "`transfer` works on this machine's filesystem only" in said
+        assert main(["-c", str(config), "snapshot"]) == 0
+        assert seen.opened == [(FAR, "far-", {"create": True})]
+        assert seen.snapshots == 1
 
-    def test_run_says_in_a_dry_run_that_it_would_be_refused(self, tmp_path):
-        config = _config(
-            tmp_path,
-            f'path = "{FAR}"\nsnapshot_prefix = "far-"',
-            f'[[volumes.targets]]\npath = "{tmp_path}"\n',
-        )
-        rc, said = _command("-c", str(config), "run", "--dry-run")
-        assert rc == 0, said
-        assert "WOULD BE REFUSED" in said
-        assert "`run` works on this machine's filesystem only" in said
-        assert sorted(p.name for p in tmp_path.iterdir()) == ["config.toml"]
-
-    def test_backing_it_up_is_refused_before_anything_is_opened(
+    def test_run_takes_one_and_refuses_a_target_on_another_host(
         self, tmp_path, monkeypatch
     ):
-        from btrfs_backup_ng import endpoint as endpoint_package
+        """The target is refused by name, before it is opened; the snapshot
+        is taken, as for any target that fails."""
         from btrfs_backup_ng.cli import run
 
-        monkeypatch.setattr(
-            endpoint_package,
-            "choose_endpoint",
-            lambda *a, **k: pytest.fail("an endpoint was opened"),
-        )
+        seen = self._opened(monkeypatch, run)
+        reached = []
+
+        def choose(spec, config, source=False):
+            reached.append(spec)
+            raise RuntimeError("stop here")
+
+        monkeypatch.setattr(run.endpoint, "choose_endpoint", choose)
         config, _ = _load(
             tmp_path,
             f'path = "{FAR}"\nsnapshot_prefix = "far-"',
-            f'[[volumes.targets]]\npath = "{tmp_path}"\n',
+            '[[volumes.targets]]\npath = "ssh://nas/backup/far"\n'
+            f'[[volumes.targets]]\npath = "{tmp_path}/backup"\n',
         )
         done, _stats, errors = run._backup_volume(config.volumes[0], config, 1)
         assert done is False
-        (error,) = errors
-        assert "`run` works on this machine's filesystem only" in error
+        assert seen.opened == [(FAR, "far-", {"create": True})]
+        assert seen.snapshots == 1
+        assert reached == [f"{tmp_path}/backup"]
+        assert any(
+            "ssh://nas/backup/far" in e and "is not supported yet" in e for e in errors
+        ), errors
+
+    def test_run_with_no_target_that_is_served_takes_no_snapshot(
+        self, tmp_path, monkeypatch
+    ):
+        """One would be taken on every run for nothing to receive."""
+        from btrfs_backup_ng.cli import run
+
+        seen = self._opened(monkeypatch, run)
+        config, _ = _load(
+            tmp_path,
+            f'path = "{FAR}"\nsnapshot_prefix = "far-"',
+            '[[volumes.targets]]\npath = "ssh://nas/backup/far"\n',
+        )
+        done, _stats, errors = run._backup_volume(config.volumes[0], config, 1)
+        assert done is False
+        assert seen.opened == [] and seen.snapshots == 0
+        assert any("so no snapshot of it was taken" in e for e in errors), errors
+
+    def test_transfer_opens_it_as_the_source_of_a_backup(self, tmp_path, monkeypatch):
+        from btrfs_backup_ng.cli import transfer as command
+
+        seen = self._opened(monkeypatch, command)
+        monkeypatch.setattr(
+            command.endpoint,
+            "choose_endpoint",
+            lambda *a, **k: pytest.fail("the target was opened"),
+        )
+        config = _config(
+            tmp_path,
+            f'path = "{FAR}"\nsnapshot_prefix = "far-"',
+            '[[volumes.targets]]\npath = "ssh://nas/backup/far"\n',
+        )
+        assert main(["-c", str(config), "transfer"]) == 1
+        assert seen.opened == [(FAR, "far-", {"write": True})]
+        assert seen.snapshots == 0
+
+    def test_transfer_of_one_never_backed_up_sends_nothing(
+        self, tmp_path, monkeypatch, caplog, capsys
+    ):
+        from btrfs_backup_ng.cli import transfer as command
+
+        seen = self._opened(monkeypatch, command, present=False)
+        monkeypatch.setattr(
+            command.endpoint,
+            "choose_endpoint",
+            lambda *a, **k: pytest.fail("the target was opened"),
+        )
+        config = _config(
+            tmp_path,
+            f'path = "{FAR}"\nsnapshot_prefix = "far-"',
+            f'[[volumes.targets]]\npath = "{tmp_path}/backup"\n',
+        )
+        with caplog.at_level("WARNING"):
+            main(["-c", str(config), "transfer"])
+        assert seen.opened == [(FAR, "far-", {"write": True})]
+        said = self._said(caplog, capsys)
+        assert "Snapshot directory does not exist: /srv/data/.snapshots" in said
         assert sorted(p.name for p in tmp_path.iterdir()) == ["config.toml"]
 
-    @pytest.mark.parametrize("command", ["snapshot", "transfer"])
-    def test_a_dry_run_names_it_and_exits_0(self, tmp_path, command, capsys):
+    def test_prune_plans_its_source_on_its_host(self, tmp_path, monkeypatch):
+        from btrfs_backup_ng.cli import prune as command
+
+        seen = self._opened(monkeypatch, command)
+        planned = []
+
+        def plan(endpoint, retention, prefix, fmt):
+            planned.append((type(endpoint).__name__, prefix))
+            return [], []
+
+        monkeypatch.setattr(command, "plan_endpoint_retention", plan)
         config = _config(tmp_path, f'path = "{FAR}"\nsnapshot_prefix = "far-"')
-        assert main(["-c", str(config), command, "--dry-run"]) == 0
-        said = " ".join(capsys.readouterr().out.split())
-        assert "WOULD BE REFUSED" in said and "on another host" in said
+        assert main(["-c", str(config), "prune", "--yes"]) == 0
+        assert seen.opened == [(FAR, "far-", {"write": True})]
+        assert planned == [("Source", "far-")]
+
+    def test_estimate_reads_it_and_writes_nothing_there(
+        self, tmp_path, monkeypatch, caplog, capsys
+    ):
+        from btrfs_backup_ng.cli import estimate as command
+
+        seen = self._opened(monkeypatch, command, present=False)
+        config = _config(
+            tmp_path,
+            f'path = "{FAR}"\nsnapshot_prefix = "far-"',
+            f'[[volumes.targets]]\npath = "{tmp_path}/backup"\n',
+        )
+        with caplog.at_level("ERROR"):
+            assert main(["-c", str(config), "estimate", "--volume", FAR]) == 1
+        # Opened as a source that is read: neither written to nor created.
+        assert seen.opened == [(FAR, "far-", {})]
+        assert "there is nothing to estimate" in self._said(caplog, capsys)
+
+    def test_estimate_of_a_host_that_cannot_be_reached_says_so(
+        self, tmp_path, monkeypatch, caplog, capsys
+    ):
+        from btrfs_backup_ng.cli import estimate as command
+
+        def unreachable(volume, kwargs, **how):
+            raise ConnectionError("far is not reachable")
+
+        monkeypatch.setattr(command, "open_remote_source", unreachable)
+        config = _config(
+            tmp_path,
+            f'path = "{FAR}"\nsnapshot_prefix = "far-"',
+            f'[[volumes.targets]]\npath = "{tmp_path}/backup"\n',
+        )
+        with caplog.at_level("ERROR"):
+            assert main(["-c", str(config), "estimate", "--volume", FAR]) == 1
+        said = self._said(caplog, capsys)
+        assert "Failed to prepare source endpoint: far is not reachable" in said
+
+    def test_estimate_refuses_a_target_on_another_host_unopened(
+        self, tmp_path, monkeypatch, caplog, capsys
+    ):
+        from btrfs_backup_ng.cli import estimate as command
+
+        seen = self._opened(monkeypatch, command)
+        config = _config(
+            tmp_path,
+            f'path = "{FAR}"\nsnapshot_prefix = "far-"',
+            '[[volumes.targets]]\npath = "ssh://nas/backup/far"\n',
+        )
+        with caplog.at_level("ERROR"):
+            assert main(["-c", str(config), "estimate", "--volume", FAR]) == 1
+        assert seen.opened == []
+        assert "is not supported yet" in self._said(caplog, capsys)
+
+    @pytest.mark.parametrize("command", ["run", "transfer"])
+    def test_a_dry_run_says_which_target_would_be_refused(self, tmp_path, command):
+        config = _config(
+            tmp_path,
+            f'path = "{FAR}"\nsnapshot_prefix = "far-"',
+            f'[[volumes.targets]]\npath = "{tmp_path}/backup"\n'
+            '[[volumes.targets]]\npath = "ssh://nas/backup/far"\n',
+        )
+        rc, said = _command("-c", str(config), command, "--dry-run")
+        assert rc == 0, said
+        assert said.count("WOULD BE REFUSED") == 1
+        assert "WOULD BE REFUSED -- ssh://nas/backup/far is a target on another" in said
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["config.toml"]
+
+    @pytest.mark.parametrize("command", ["run", "snapshot", "transfer"])
+    def test_a_dry_run_of_one_that_is_served_refuses_nothing(self, tmp_path, command):
+        config = _config(
+            tmp_path,
+            f'path = "{FAR}"\nsnapshot_prefix = "far-"',
+            f'[[volumes.targets]]\npath = "{tmp_path}/backup"\n',
+        )
+        rc, said = _command("-c", str(config), command, "--dry-run")
+        assert rc == 0, said
+        assert FAR in said and "WOULD BE REFUSED" not in said
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["config.toml"]
 
     def test_a_local_volume_beside_it_is_still_done(
         self, tmp_path, monkeypatch, caplog
@@ -813,7 +974,11 @@ class TestCommandsThatWorkOnThisMachine:
             reached.append(spec)
             raise RuntimeError("stop here")
 
+        def unreachable(volume, kwargs, **how):
+            raise __util__.AbortError("far is not reachable")
+
         monkeypatch.setattr(snapshot_command.endpoint, "choose_endpoint", choose)
+        monkeypatch.setattr(snapshot_command, "open_remote_source", unreachable)
         config = _config(
             tmp_path,
             f'path = "{FAR}"\nsnapshot_prefix = "far-"',
@@ -923,39 +1088,84 @@ class TestWhatLooksAtTheConfiguration:
 
         monkeypatch.setattr(__util__, "backup_volume_problems", forbidden)
 
-    def test_validate_says_what_run_will_do_and_asks_nothing_here(self, monkeypatch):
-        """Nothing on this machine says anything about it. An all-clear would
-        be for a configuration `run` backs up nothing of."""
+    def test_validate_asks_nothing_here_and_knows_which_target_is_refused(
+        self, monkeypatch
+    ):
+        """Nothing on this machine says anything about it, and `validate`
+        opens no connection. What `run` will refuse is known from the file."""
         from btrfs_backup_ng.cli import config_cmd
+        from btrfs_backup_ng.config.schema import TargetConfig
 
         self._forbid(monkeypatch)
-        (problem,) = config_cmd._volume_readiness_problems(_far())
-        assert "`run`, `snapshot`, `transfer` and `prune` refuse it" in problem
+        far = _far()
+        assert config_cmd._volume_readiness_problems(far) == []
+        far.targets = [
+            TargetConfig(path="/backup/far"),
+            TargetConfig(path="ssh://nas/backup/far"),
+        ]
+        (problem,) = config_cmd._volume_readiness_problems(far)
+        assert "ssh://nas/backup/far" in problem and "not supported yet" in problem
 
     def test_validate_does_not_give_the_all_clear(self, tmp_path):
+        """It did not look, and says so, with what does."""
         config = _config(
             tmp_path,
             f'path = "{FAR}"\nsnapshot_prefix = "far-"',
             '[[volumes.targets]]\npath = "/backup/far"\n',
         )
         rc, said = _command("-c", str(config), "config", "validate")
-        assert rc == 2, said
-        assert "All enabled volumes look usable" not in said
-        assert "is a volume on another host" in said
+        assert rc == 0, said
+        assert "look usable" not in said
+        assert f"Not examined: 1 volume(s) on another host ({FAR})" in said
+        assert "`doctor` asks their hosts" in said
 
-    def test_doctor_warns_and_examines_nothing_of_it_here(self, monkeypatch):
+    def test_validate_of_a_target_that_is_refused_is_not_ready(self, tmp_path):
+        config = _config(
+            tmp_path,
+            f'path = "{FAR}"\nsnapshot_prefix = "far-"',
+            '[[volumes.targets]]\npath = "ssh://nas/backup/far"\n',
+        )
+        rc, said = _command("-c", str(config), "config", "validate")
+        assert rc == 2, said
+        assert "ssh://nas/backup/far is a target on another host" in said
+
+    def test_validate_beside_a_local_volume_clears_only_that_one(self, tmp_path):
+        local = tmp_path / "vol"
+        config = _config(
+            tmp_path,
+            f'path = "{FAR}"\nsnapshot_prefix = "far-"',
+            f'[[volumes]]\npath = "{local}"\n',
+        )
+        from btrfs_backup_ng.cli import config_cmd
+
+        with pytest.MonkeyPatch.context() as patched:
+            patched.setattr(
+                config_cmd,
+                "_volume_readiness_problems",
+                lambda volume: [],
+            )
+            assert main(["-c", str(config), "config", "validate"]) == 0
+
+    def test_doctor_examines_nothing_of_it_on_this_machine(self, monkeypatch):
+        """What it reports is asked of the host
+        (tests/test_backing_up_a_volume_on_another_host.py)."""
         from btrfs_backup_ng.core import doctor
 
         self._forbid(monkeypatch)
+        far = _far()
+        monkeypatch.setattr(remote_source, "readiness", lambda endpoint, v: [])
         checker = doctor.Doctor.__new__(doctor.Doctor)
-        checker.config = SimpleNamespace(get_enabled_volumes=lambda: [_far()])
+        checker.config = SimpleNamespace(get_enabled_volumes=lambda: [far])
+        checker._remote_sources = {far.path: (object(), False)}
+        monkeypatch.setattr(
+            checker,
+            "_source_lock_findings",
+            lambda volume: pytest.fail("its own locks were looked for here"),
+        )
         (finding,) = checker._check_volume_paths()
-        assert finding.severity is doctor.DiagnosticSeverity.WARN
-        assert "is on another host and is not examined from here" in finding.message
-        assert "refuse it and back up nothing of it" in finding.message
+        assert finding.severity is doctor.DiagnosticSeverity.OK
         (finding,) = checker._check_stale_locks()
-        assert finding.severity is doctor.DiagnosticSeverity.INFO
-        assert "are on its host" in finding.message
+        assert finding.message == "No locks held"
 
     def test_doctor_still_examines_the_lock_stores_of_its_targets(self, monkeypatch):
         """Its backups are on targets like any volume's, and a pin left there
@@ -968,6 +1178,7 @@ class TestWhatLooksAtTheConfiguration:
         far = _far()
         far.targets = [TargetConfig(path="/backup/far")]
         checker.config = SimpleNamespace(get_enabled_volumes=lambda: [far])
+        checker._remote_sources = {far.path: (object(), False)}
         monkeypatch.setattr(
             checker,
             "_target_store_findings",
@@ -1032,7 +1243,9 @@ class TestAVolumeBtrbkHasOnAnotherHost:
             2201,
         )
         said = [w for w in warnings if "is a volume on another host" in w]
-        assert len(said) == 1 and "`list` and `status` read it" in said[0]
+        assert len(said) == 1
+        assert "a target on another host is refused for it" in said[0]
+        assert "to write the lock store in it" in said[0]
 
     @pytest.mark.parametrize(
         "written, path",

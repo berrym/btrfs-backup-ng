@@ -22,7 +22,8 @@ from ..core.estimate import (
     format_size,
     print_estimate,
 )
-from ..core.target import parse_target
+from ..core import remote_source
+from ..core.target import TargetKind, parse_target
 from ..core.space import (
     DEFAULT_SAFETY_MARGIN_PERCENT,
     SpaceCheck,
@@ -33,6 +34,7 @@ from .common import (
     apply_config_verbosity,
     apply_configured_verbosity,
     local_volume_path,
+    open_remote_source,
     resolve_snapshot_dir,
     get_fs_checks_mode,
     get_log_level,
@@ -145,27 +147,56 @@ def _estimate_from_config(args: argparse.Namespace, volume_path: str) -> int:
     # BASE directory while the transfer reads <base>/<source name>. Measured
     # on one config: `list` showed 2 source snapshots where `estimate`
     # reported snapshot_count 0 and 0 bytes.
+    source_options = {
+        "snap_prefix": volume.snapshot_prefix,
+        "fs_checks": "auto",
+        "timestamp_format": get_timestamp_format(config),
+    }
     try:
-        source_path = local_volume_path(volume, "`estimate --volume`")
-        snapshot_dir = resolve_snapshot_dir(
-            volume.snapshot_dir, source_path, subvolume=volume.snapshot_dir_subvolume
-        )
+        if remote_source.is_remote(volume):
+            # Read where it is, and nothing written there. A volume that was
+            # never backed up has no snapshot directory yet, and so nothing
+            # to estimate; listing a directory that is not there would fail
+            # instead of finding nothing.
+            if parse_target(target.path).kind is TargetKind.SSH:
+                raise __util__.AbortError(
+                    remote_source.target_refusal(volume, target.path)
+                )
+            try:
+                source_ep, present = open_remote_source(volume, source_options)
+            except __util__.AbortError:
+                raise
+            except Exception as e:
+                logger.error("Failed to prepare source endpoint: %s", e)
+                return 1
+            shown = f"{remote_source.host_of(volume)}:{volume.remote_snapshot_dir()}"
+            if not present:
+                raise __util__.AbortError(
+                    f"{volume.remote_snapshot_dir()} on "
+                    f"{remote_source.host_of(volume)}, where the snapshots of "
+                    f"{volume.path} are expected, does not exist: there is "
+                    "nothing to estimate."
+                )
+        else:
+            source_path = local_volume_path(volume, "`estimate --volume`")
+            snapshot_dir = resolve_snapshot_dir(
+                volume.snapshot_dir,
+                source_path,
+                subvolume=volume.snapshot_dir_subvolume,
+            )
+            shown = str(snapshot_dir)
     except __util__.AbortError as e:
         logger.error("%s", e)
         return 1
 
     try:
-        source_ep = endpoint.choose_endpoint(
-            str(snapshot_dir),
-            {
-                "path": snapshot_dir,
-                "snap_prefix": volume.snapshot_prefix,
-                "fs_checks": "auto",
-                "timestamp_format": get_timestamp_format(config),
-            },
-            source=True,
-        )
-        source_ep.prepare()
+        if not remote_source.is_remote(volume):
+            source_ep = endpoint.choose_endpoint(
+                str(snapshot_dir),
+                {"path": snapshot_dir, **source_options},
+                source=True,
+            )
+            source_ep.prepare()
     except Exception as e:
         logger.error("Failed to prepare source endpoint: %s", e)
         return 1
@@ -199,8 +230,8 @@ def _estimate_from_config(args: argparse.Namespace, volume_path: str) -> int:
     # Output results. The status says what the words say: 0 only for a
     # complete estimate that fits, so a script need not parse the output.
     if json_output:
-        return _print_json(estimate, str(snapshot_dir), target.path, dest_ep, args)
-    print_estimate(estimate, str(snapshot_dir), target.path)
+        return _print_json(estimate, shown, target.path, dest_ep, args)
+    print_estimate(estimate, shown, target.path)
     return _print_space_check(args, dest_ep, estimate)
 
 

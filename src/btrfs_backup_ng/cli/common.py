@@ -669,9 +669,14 @@ def local_volume_path(volume, what: str) -> Path:
 
 
 def dry_run_snapshot_dir_problems(volume, what: str) -> list[str]:
-    """What a dry run says would refuse this volume's source."""
+    """What a dry run says would refuse this volume's source.
+
+    A volume on another host is not examined: a dry run opens no connection.
+    Which of its targets are not served is known without one, and is said
+    beside the targets (``core.remote_source.unserved_targets``).
+    """
     if remote_source.is_remote(volume):
-        return [remote_source.refusal(volume, what)]
+        return []
     return __util__.snapshot_dir_problems(
         volume.snapshot_dir,
         Path(volume.path).resolve(),
@@ -679,7 +684,9 @@ def dry_run_snapshot_dir_problems(volume, what: str) -> list[str]:
     )
 
 
-def open_remote_source(volume, endpoint_kwargs: dict) -> tuple[Any, bool]:
+def open_remote_source(
+    volume, endpoint_kwargs: dict, *, write: bool = False, create: bool = False
+) -> tuple[Any, bool]:
     """The endpoint on a remote volume's snapshots, and whether there are any.
 
     For a volume whose path is ``ssh://``: connected, the volume established
@@ -687,18 +694,44 @@ def open_remote_source(volume, endpoint_kwargs: dict) -> tuple[Any, bool]:
     configuration names (``core.remote_source.check``). The second value is
     False when the directory is not there yet, which a volume that was never
     backed up is allowed; listing it would fail instead of finding nothing.
+
+    As it is, for the commands that read: nothing is written on the host.
+    ``write`` opens the source of a backup instead, whose pins are owed
+    beyond this process and whose snapshots may be created and deleted.
+    ``create`` also makes the snapshot directory where it may be made
+    (``core.remote_source.ensure_snapshot_dir``), for the commands that take
+    a snapshot.
     """
     from .. import endpoint
 
     kwargs = dict(endpoint_kwargs)
     kwargs["path"] = volume.remote_snapshot_dir()
     kwargs["snapshot_folder"] = kwargs["path"]
-    kwargs["read_only"] = True
+    kwargs["backup_source" if write or create else "read_only"] = True
     thread_ssh_target_config(kwargs, volume)
     source_endpoint = endpoint.choose_endpoint(volume.path, kwargs, source=True)
     source_endpoint.prepare()
     remote_source.check(source_endpoint, volume)
+    if create:
+        remote_source.ensure_snapshot_dir(source_endpoint, volume)
+        return source_endpoint, True
     return source_endpoint, remote_source.has_snapshot_dir(source_endpoint, volume)
+
+
+def refuse_remote_to_remote(volume, target) -> None:
+    """Refuse a target on another host for a volume on another host.
+
+    The stream of such a pair has to pass through this machine from one ssh
+    connection into another, which is not built yet. A local btrfs target,
+    ``raw://`` and ``raw+ssh://`` are served. Raised per target, so the
+    volume's other targets are still served.
+    """
+    from ..core.target import TargetKind
+
+    if not remote_source.is_remote(volume):
+        return
+    if parse_target(target.path).kind is TargetKind.SSH:
+        raise __util__.AbortError(remote_source.target_refusal(volume, target.path))
 
 
 def snapper_destination_options(

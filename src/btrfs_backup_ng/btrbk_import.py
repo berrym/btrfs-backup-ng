@@ -986,9 +986,11 @@ def convert_to_toml(btrbk_config: BtrbkConfig) -> tuple[str, list[str]]:
                         )
                 warnings.append(
                     f"Line {subvolume.line}: {full_path} is a volume on another "
-                    "host. `list` and `status` read it; `run`, `snapshot`, "
-                    "`transfer` and `prune` refuse it and go on with the other "
-                    "volumes."
+                    "host. It is backed up to a local target, raw:// and "
+                    "raw+ssh://; a target on another host is refused for it. "
+                    "The account that connects must be able to create its "
+                    "snapshot directory on that host, or find it there, and "
+                    "to write the lock store in it (`doctor` checks both)."
                 )
 
             lines.append("[[volumes]]")

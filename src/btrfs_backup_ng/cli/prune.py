@@ -31,6 +31,7 @@ from .common import (
     apply_config_verbosity,
     btrfs_debug_enabled,
     local_volume_path,
+    open_remote_source,
     resolve_snapshot_dir,
     assert_target_mounted,
     get_log_level,
@@ -777,16 +778,6 @@ def execute_prune(args: argparse.Namespace) -> int:
         volume_had_errors = False
         volumes_processed += 1
 
-        if remote_source.is_remote(volume):
-            # Refused whole, before anything of it is opened. Its targets are
-            # pruned by this same command, so going on to them would delete
-            # backups under a message that says nothing was changed.
-            said = remote_source.refusal(volume, "`prune`")
-            logger.error("  %s", said)
-            error_messages.append(f"Source {volume.path}: {said}")
-            volumes_failed += 1
-            continue
-
         if volume.is_snapper_source():
             # A snapper volume's destinations hold numbered slots, not
             # prefix-named snapshots: the native listing below finds nothing
@@ -836,38 +827,44 @@ def execute_prune(args: argparse.Namespace) -> int:
         else:
             # Prune source snapshots
             try:
-                source_path = local_volume_path(volume, "`prune`")
+                if remote_source.is_remote(volume):
+                    source_endpoint, present = open_remote_source(
+                        volume, endpoint_kwargs, write=True
+                    )
+                else:
+                    source_path = local_volume_path(volume, "`prune`")
 
-                # ONE resolution for every command (resolve_snapshot_dir), so
-                # this command reads exactly the directory run/snapshot write. A
-                # missing absolute base is refused there with the mount diagnosis
-                # instead of the generic warning below.
-                # A refusal fails the source only, below: the targets have
-                # nothing to do with it and are still pruned.
-                full_snapshot_dir = resolve_snapshot_dir(
-                    volume.snapshot_dir,
-                    source_path,
-                    subvolume=volume.snapshot_dir_subvolume,
-                )
+                    # ONE resolution for every command (resolve_snapshot_dir),
+                    # so this command reads exactly the directory run/snapshot
+                    # write. A missing absolute base is refused there with the
+                    # mount diagnosis instead of the generic warning below.
+                    # A refusal fails the source only, below: the targets have
+                    # nothing to do with it and are still pruned.
+                    full_snapshot_dir = resolve_snapshot_dir(
+                        volume.snapshot_dir,
+                        source_path,
+                        subvolume=volume.snapshot_dir_subvolume,
+                    )
+                    present = full_snapshot_dir.exists()
+                    if present:
+                        source_kwargs = dict(endpoint_kwargs)
+                        source_kwargs["path"] = full_snapshot_dir
+                        source_kwargs["snapshot_folder"] = str(full_snapshot_dir)
 
-                if not full_snapshot_dir.exists():
+                        source_endpoint = endpoint.choose_endpoint(
+                            str(source_path),
+                            source_kwargs,
+                            source=True,
+                        )
+                        source_endpoint.prepare()
+
+                if not present:
                     # Skip the SOURCE only. `continue` here skipped this
                     # volume's TARGETS as well, so a volume whose snapshot
                     # directory had been removed left its backups unpruned
                     # forever while `prune` still reported success.
                     logger.info("  No snapshot directory found; skipping source")
                 else:
-                    source_kwargs = dict(endpoint_kwargs)
-                    source_kwargs["path"] = full_snapshot_dir
-                    source_kwargs["snapshot_folder"] = str(full_snapshot_dir)
-
-                    source_endpoint = endpoint.choose_endpoint(
-                        str(source_path),
-                        source_kwargs,
-                        source=True,
-                    )
-                    source_endpoint.prepare()
-
                     to_keep, to_delete = plan_endpoint_retention(
                         source_endpoint,
                         source_retention,

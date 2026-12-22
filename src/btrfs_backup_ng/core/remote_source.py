@@ -22,10 +22,24 @@ from typing import Any
 
 from .. import __util__
 
-__all__ = ["check", "has_snapshot_dir", "host_of", "is_remote", "refusal"]
+__all__ = [
+    "check",
+    "ensure_snapshot_dir",
+    "has_snapshot_dir",
+    "host_of",
+    "is_remote",
+    "readiness",
+    "refusal",
+    "state_of",
+    "target_refusal",
+    "unserved_targets",
+]
 
 #: What can be done with a volume on another host, for the refusals.
-READABLE = "`list` and `status` read it"
+SERVED = (
+    "`run`, `snapshot`, `transfer`, `prune`, `estimate`, `list` and `status` "
+    "work on it over ssh"
+)
 
 
 def is_remote(volume: Any) -> bool:
@@ -47,8 +61,34 @@ def refusal(volume: Any, what: str) -> str:
     """Why ``what`` is not done for a volume on another host."""
     return (
         f"{volume.path} is a volume on another host, and {what} works on "
-        f"this machine's filesystem only. {READABLE}. Nothing was changed."
+        f"this machine's filesystem only. {SERVED}. Nothing was changed."
     )
+
+
+def target_refusal(volume: Any, target_path: str) -> str:
+    """Why a target on another host is not served for a volume on another
+    host: the one pair whose stream would pass from one ssh connection into
+    another through this machine, which is not built yet."""
+    return (
+        f"{target_path} is a target on another host for {volume.path}, a "
+        "volume on another host. A transfer from one host to another through "
+        "this machine is not supported yet; a local target, raw:// and "
+        "raw+ssh:// are. Nothing was transferred to it."
+    )
+
+
+def unserved_targets(volume: Any) -> list[str]:
+    """The refusal for each of the volume's targets that is not served, known
+    from the configuration alone."""
+    from .target import TargetKind, parse_target
+
+    if not is_remote(volume):
+        return []
+    return [
+        target_refusal(volume, target.path)
+        for target in getattr(volume, "targets", None) or []
+        if parse_target(target.path).kind is TargetKind.SSH
+    ]
 
 
 def _text(value: Any) -> str:
@@ -97,13 +137,17 @@ def check(endpoint: Any, volume: Any) -> None:
 
 
 def _state(endpoint: Any, volume: Any, path: str) -> str:
-    """What ``path`` is on the volume's host: ``DIR``, ``OTHER`` or ``MISSING``.
+    return state_of(endpoint, host_of(volume), path)
+
+
+def state_of(endpoint: Any, host: str, path: str) -> str:
+    """What ``path`` is on ``host``: ``DIR``, ``OTHER`` or ``MISSING``.
 
     ``MISSING`` only when it is known to be absent. A path that cannot be
     looked at, and a check that did not run, are refused: either would
-    otherwise read as a volume without snapshots.
+    otherwise read as a volume without snapshots, or as a name that is free
+    for a new one.
     """
-    host = host_of(volume)
     quoted = shlex.quote(path)
     parent = shlex.quote(posixpath.dirname(path) or "/")
     script = (
@@ -186,3 +230,204 @@ def has_snapshot_dir(endpoint: Any, volume: Any) -> bool:
             f"of {volume.path} are expected."
         )
     return state == "DIR"
+
+
+def ensure_snapshot_dir(endpoint: Any, volume: Any) -> None:
+    """Make the directory the volume's snapshots go into, where that is
+    making one directory below something that is there.
+
+    The rule of this machine, asked of the host: the volume, and the base of
+    an absolute ``snapshot_dir``, are locations and are never created; what
+    lies below them is, one component at a time and none through a link.
+    It is made by the account that connects, with ``mkdir``: btrfs is the one
+    program elevated on that host, and a directory is not made with it.
+    Where that account may not write below the volume, the refusal names the
+    commands that make the directory once and give it to the account, which
+    is also what lets it keep the lock store there.
+    """
+    if has_snapshot_dir(endpoint, volume):
+        return
+    host = host_of(volume)
+    path = volume.remote_snapshot_dir()
+    base = _base_of(volume)
+    below = posixpath.relpath(path, base)
+    if below.startswith(".."):
+        raise __util__.AbortError(
+            f"{path} on {host}, where the snapshots of {volume.path} are "
+            f"expected, does not exist and does not lie below {base}, so it "
+            "is not created. Nothing was created."
+        )
+    steps = []
+    current = base
+    for component in below.split("/"):
+        current = posixpath.join(current, component)
+        quoted = shlex.quote(current)
+        steps.append(
+            f"if [ -L {quoted} ]; then echo LINK; exit 0; fi; "
+            # Another run may make it between the look and the mkdir: one
+            # that is there afterwards, and no link, was not refused.
+            f"if [ ! -d {quoted} ]; then mkdir -m 700 {quoted} 2>/dev/null "
+            f"|| {{ [ -d {quoted} ] && [ ! -L {quoted} ]; }} "
+            "|| { echo REFUSED; exit 0; }; fi; "
+        )
+    result = endpoint._exec_remote_command(
+        ["sh", "-c", "".join(steps) + "echo MADE"],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    words = _text(result.stdout).split()
+    verdict = words[-1] if words else ""
+    if result.returncode == 0 and verdict == "MADE":
+        return
+    if result.returncode == 0 and verdict == "LINK":
+        raise __util__.AbortError(
+            f"A component of {path} on {host} is a symbolic link, and the "
+            "snapshot directory is not created through one. Nothing was "
+            "created."
+        )
+    if result.returncode != 0 or verdict != "REFUSED":
+        raise __util__.AbortError(
+            f"Could not create {path} on {host}: the attempt exited "
+            f"{result.returncode}. {_text(result.stderr).strip()}".strip()
+        )
+    raise __util__.AbortError(_not_creatable(endpoint, volume, base))
+
+
+def _not_creatable(endpoint: Any, volume: Any, base: str) -> str:
+    """The snapshot directory is missing and the account may not make it."""
+    host = host_of(volume)
+    path = volume.remote_snapshot_dir()
+    quoted = shlex.quote(path)
+    return (
+        f"The snapshot directory {path} on {host} does not exist, and the "
+        f"account that connects may not create it below {base}. Only btrfs "
+        f"is elevated on that host, and a directory is not made with it. "
+        f"Create it once, as root on that host: mkdir -p {quoted}; "
+        f"chown {shlex.quote(_account(endpoint))} {quoted}; chmod 700 {quoted}. "
+        "Nothing was created."
+    )
+
+
+def _account(endpoint: Any) -> str:
+    """The account the connection runs as, asked of the host: a URL without
+    a user leaves it to ssh, and the command an administrator is given has
+    to name it."""
+    try:
+        done = endpoint._exec_remote_command(
+            ["id", "-un"], check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        words = _text(done.stdout).split()
+        if done.returncode == 0 and len(words) == 1:
+            return words[0]
+    except Exception:  # noqa: BLE001 - the name configured is the next best
+        pass
+    return str(endpoint.config.get("username") or "ACCOUNT")
+
+
+def _base_of(volume: Any) -> str:
+    """What the snapshot directory is created below, and is never created."""
+    if posixpath.isabs(volume.snapshot_dir):
+        return posixpath.normpath(volume.snapshot_dir)
+    return str(volume.remote_path)
+
+
+def readiness(endpoint: Any, volume: Any) -> list[str]:
+    """What would refuse a backup of this volume, as far as it can be found
+    without making a directory or a snapshot on its host: for ``doctor``.
+
+    Two things are asked, both of which a backup needs before it creates a
+    snapshot. Whether the snapshot directory is there or may be made by the
+    account that connects; and whether that account may write the lock store
+    in it, or the store may do so elevated (it elevates with ``sudo -n sh``,
+    which a rule for btrfs alone refuses). A snapshot that cannot be pinned
+    is not taken, so a store that cannot be written is a backup that does
+    not run, and it is better said here than found by the timer.
+
+    Whether the store may elevate is found by asking sudo, which records a
+    refusal in the host's log; it is asked only where the account cannot
+    write by itself. What the store checks when it writes (who owns the
+    lock directory, who else may write it) is not repeated here.
+    """
+    from ..sshutil.lock import LOCK_DIR_NAME, elevation_refused_message
+
+    host = host_of(volume)
+    path = volume.remote_snapshot_dir()
+    base = _base_of(volume)
+    capture: dict[str, Any] = {
+        "check": False,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+
+    def ask(script: str) -> tuple[int, str, str]:
+        done = endpoint._exec_remote_command(["sh", "-c", script], **capture)
+        words = _text(done.stdout).split()
+        return done.returncode, words[-1] if words else "", _text(done.stderr)
+
+    if not has_snapshot_dir(endpoint, volume):
+        if posixpath.relpath(path, base).startswith(".."):
+            return [
+                f"{path} on {host}, where the snapshots of {volume.path} are "
+                f"expected, does not exist and does not lie below {base}, so "
+                "it is not created."
+            ]
+        # The nearest directory that is there decides whether the rest can
+        # be made below it.
+        nearest = posixpath.dirname(path)
+        while nearest != base and state_of(endpoint, host, nearest) == "MISSING":
+            nearest = posixpath.dirname(nearest)
+        quoted = shlex.quote(nearest)
+        rc, verdict, err = ask(
+            f"if [ -L {quoted} ]; then echo LINK; "
+            f"elif [ ! -d {quoted} ]; then echo OTHER; "
+            f"elif [ -w {quoted} ] && [ -x {quoted} ]; then echo YES; "
+            "else echo NO; fi"
+        )
+        if nearest != base and rc == 0 and verdict in ("LINK", "OTHER"):
+            return [
+                f"{nearest} on {host} is not a directory of its own (a link, "
+                f"or something else under that name), and {path} is not "
+                "created through it."
+            ]
+        if rc != 0 or verdict not in ("YES", "NO"):
+            return [
+                f"Could not look at {nearest} on {host}: the check exited "
+                f"{rc}. {err.strip()}".strip()
+            ]
+        return [] if verdict == "YES" else [_not_creatable(endpoint, volume, base)]
+
+    store = posixpath.join(path, LOCK_DIR_NAME)
+    quoted_dir, quoted_store = shlex.quote(path), shlex.quote(store)
+    rc, verdict, err = ask(
+        f"if [ -L {quoted_store} ]; then echo OTHER; "
+        f"elif [ -d {quoted_store} ]; then "
+        f"if [ -w {quoted_store} ] && [ -x {quoted_store} ]; then echo YES; "
+        "else echo NO; fi; "
+        f"elif [ -e {quoted_store} ]; then echo OTHER; "
+        f"elif [ -w {quoted_dir} ] && [ -x {quoted_dir} ]; then echo YES; "
+        "else echo NO; fi"
+    )
+    if rc != 0 or verdict not in ("YES", "NO", "OTHER"):
+        return [
+            f"Could not look at the lock store {store} on {host}: the check "
+            f"exited {rc}. {err.strip()}".strip()
+        ]
+    if verdict == "YES":
+        return []
+    if verdict == "OTHER":
+        return [
+            f"{store} on {host} is not a directory. It is where the locks of "
+            f"the snapshots of {volume.path} are kept, and no snapshot is "
+            "taken that cannot be pinned there."
+        ]
+    done = endpoint._exec_remote_command(
+        ["sudo", "-n", "sh", "-c", "echo ELEVATED"], **capture
+    )
+    if done.returncode == 0 and "ELEVATED" in _text(done.stdout).split():
+        return []
+    said = elevation_refused_message(store, done.returncode, _text(done.stderr))
+    return [
+        f"A backup of {volume.path} would be refused before its snapshot is "
+        f"taken: on {host}, {said}."
+    ]

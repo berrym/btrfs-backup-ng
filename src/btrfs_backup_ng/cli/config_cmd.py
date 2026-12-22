@@ -1304,12 +1304,9 @@ def _volume_readiness_problems(volume: Any) -> list[str]:
 
     if remote_source.is_remote(volume):
         # Nothing on this machine says anything about it, and `validate`
-        # opens no connection. What is known is what `run` will do with it.
-        return [
-            f"{volume.path} is a volume on another host. {remote_source.READABLE}; "
-            "`run`, `snapshot`, `transfer` and `prune` refuse it and back up "
-            "nothing of it."
-        ]
+        # opens no connection (`doctor` does). What is known without one is
+        # which of its targets `run` will refuse.
+        return remote_source.unserved_targets(volume)
     try:
         return __util__.backup_volume_problems(
             str(volume.path),
@@ -1403,7 +1400,21 @@ def _validate_config(args: argparse.Namespace) -> int:
             return 2
 
         print("")
-        print("All enabled volumes look usable from this machine.")
+        far = [v.path for v in enabled if remote_source.is_remote(v)]
+        if len(far) < len(enabled) or not enabled:
+            print(
+                "All enabled volumes on this machine look usable."
+                if far
+                else "All enabled volumes look usable from this machine."
+            )
+        if far:
+            # Said, not passed over: an all-clear for a volume nothing was
+            # asked about is not one.
+            print(
+                f"Not examined: {len(far)} volume(s) on another host "
+                f"({', '.join(far)}). `validate` opens no connection; "
+                "`doctor` asks their hosts."
+            )
         return 0
 
     except ConfigError as e:

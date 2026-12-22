@@ -115,6 +115,18 @@ RECEIVING_DIR_NAME = ".btrfs-backup-ng.receiving"
 #: Holder files for a SHARED lock live here, one per holder.
 HOLDERS_DIR_NAME = "holders"
 
+#: Beside ``holders``, in the same lock directory: the pins that are OWED.
+#: A record in ``holders`` is a pin for as long as its holder beats, which is
+#: right for a restore or a receive and wrong for a backup's source: a
+#: transfer that failed leaves its snapshot pinned so that the next run can
+#: still send it, and that run is another process, hours or days later. A
+#: record here is a pin at any age, written by the run that owes the snapshot
+#: to a target and removed when the target is confirmed to hold it. Its own
+#: directory, not a flag in the record: the sweep removes what is old in
+#: ``holders`` and never looks here, and a record that cannot be parsed is
+#: still, by where it lies, owed.
+OWED_DIR_NAME = "owed"
+
 #: An exclusive lock's holder record: ``owner.<token>``, the holder's payload,
 #: its mtime refreshed by the heartbeat. Named by the holder's own token so
 #: that removing it can only ever remove that holder's lock.
@@ -278,12 +290,16 @@ class Holder:
     is impossible; deleting the file it was found in is not.
     """
 
-    __slots__ = ("dir_name", "file_name", "info")
+    __slots__ = ("dir_name", "file_name", "info", "durable")
 
-    def __init__(self, dir_name: str, file_name: str, info: dict) -> None:
+    def __init__(
+        self, dir_name: str, file_name: str, info: dict, durable: bool = False
+    ) -> None:
         self.dir_name = dir_name
         self.file_name = file_name
         self.info = info
+        #: Found in ``OWED_DIR_NAME``: a pin at any age, with no beat.
+        self.durable = durable
 
     @property
     def lock_id(self) -> Optional[str]:
@@ -296,10 +312,11 @@ class Holder:
     def __eq__(self, other: Any) -> bool:
         if not isinstance(other, Holder):
             return NotImplemented
-        return (self.dir_name, self.file_name, self.info) == (
+        return (self.dir_name, self.file_name, self.info, self.durable) == (
             other.dir_name,
             other.file_name,
             other.info,
+            other.durable,
         )
 
 
@@ -910,17 +927,42 @@ class RemoteLockManager:
     # and the snapshot counts as locked while ANY holder file is fresh. What the
     # pin blocks is deletion -- see blocked_by_remote_lock -- not other readers.
 
-    def _holders_dir(self, name: str) -> str:
-        return f"{self._lock_dir(name)}/{HOLDERS_DIR_NAME}"
+    def _holders_dir(self, name: str, durable: bool = False) -> str:
+        return (
+            f"{self._lock_dir(name)}/{OWED_DIR_NAME if durable else HOLDERS_DIR_NAME}"
+        )
 
-    def _holder_file(self, name: str, lock_id: str) -> str:
-        return f"{self._holders_dir(name)}/{encode_name(str(lock_id))}"
+    def _record_name(self, lock_id: str, durable: bool = False) -> str:
+        """The file a record is kept in. A holder's is named for its lock id.
+        An owed pin's is named for the lock id AND the machine that owes it:
+        two machines that each send a volume to a target of their own under
+        one path (``/mnt/backup`` on each) owe two pins, and the one whose
+        transfer completes must not remove the other's."""
+        encoded = encode_name(str(lock_id))
+        if not durable:
+            return encoded
+        owner = hashlib.sha256((self._hostname or "unknown").encode()).hexdigest()
+        return f"{encoded}.{owner[:12]}"
 
-    def _shared_payload(self, name: str, lock_id: str, operation: str) -> str:
+    def _holder_file(self, name: str, lock_id: str, durable: bool = False) -> str:
+        return (
+            f"{self._holders_dir(name, durable)}/{self._record_name(lock_id, durable)}"
+        )
+
+    def owes(self, holder: "Holder") -> bool:
+        """Whether an owed pin is this machine's: written under its name."""
+        return bool(holder.durable) and holder.info.get("hostname") == (
+            self._hostname or "unknown"
+        )
+
+    def _shared_payload(
+        self, name: str, lock_id: str, operation: str, durable: bool = False
+    ) -> str:
         """This holder's record of its pin on ``name``: what every writer of
         a shared record, shell or local, puts in the file."""
         return json.dumps(
             {
+                **({"durable": True} if durable else {}),
                 # The lock's REAL name, because the directory holding it carries
                 # an encoded one. Identity lives here; the filename is only a
                 # filesystem-safe address for it.
@@ -933,7 +975,9 @@ class RemoteLockManager:
             }
         )
 
-    def _shared_record_script(self, name: str, lock_id: str, operation: str) -> str:
+    def _shared_record_script(
+        self, name: str, lock_id: str, operation: str, durable: bool = False
+    ) -> str:
         """The script that writes this holder's record of its pin on ``name``.
 
         Run by ``acquire_shared`` to take the pin and by the pin's heartbeat
@@ -960,13 +1004,13 @@ class RemoteLockManager:
         that check and the write that points at a FIFO or a device.
         """
         body = shlex.quote(
-            csh_safe_text(self._shared_payload(name, lock_id, operation))
+            csh_safe_text(self._shared_payload(name, lock_id, operation, durable))
         )
         root = shlex.quote(self._root)
         target = shlex.quote(self._target)
         lock = shlex.quote(self._lock_dir(name))
-        holders = shlex.quote(self._holders_dir(name))
-        holder = shlex.quote(self._holder_file(name, lock_id))
+        holders = shlex.quote(self._holders_dir(name, durable))
+        holder = shlex.quote(self._holder_file(name, lock_id, durable))
         return (
             "set -C; "
             + STORE_FUNCTIONS
@@ -1030,9 +1074,9 @@ class RemoteLockManager:
         return self._run(self._acquire_script(name, payload, token))
 
     def _record_shared(
-        self, name: str, lock_id: str, operation: str
+        self, name: str, lock_id: str, operation: str, durable: bool = False
     ) -> tuple[int, str, str]:
-        return self._run(self._shared_record_script(name, lock_id, operation))
+        return self._run(self._shared_record_script(name, lock_id, operation, durable))
 
     def _refresh_exclusive(self, name: str) -> tuple[int, str, str]:
         return self._run(self._refresh_script(name))
@@ -1054,8 +1098,15 @@ class RemoteLockManager:
             f"&& echo REFRESHED || echo UNWRITABLE; exit 0"
         )
 
-    def acquire_shared(self, name: str, lock_id: str, operation: str = "") -> str:
+    def acquire_shared(
+        self, name: str, lock_id: str, operation: str = "", durable: bool = False
+    ) -> str:
         """Add this holder's pin to ``name``. Never blocks on another holder.
+
+        ``durable`` writes the record among the owed pins (``OWED_DIR_NAME``)
+        instead: a pin at any age, with no beat, that this process does not
+        release when it exits. It is removed by ``release_shared`` with the
+        same flag, by whoever confirms that it is no longer owed.
 
         A concurrent ``release_shared`` can ``rmdir`` the lock and holders
         directories between this script creating them and writing the record
@@ -1079,14 +1130,14 @@ class RemoteLockManager:
         unwritable = 0
         while True:
             attempt += 1
-            rc, out, err = self._record_shared(name, lock_id, operation)
+            rc, out, err = self._record_shared(name, lock_id, operation, durable)
             if _verdict(out).startswith("UNSAFE"):
                 raise RemoteLockUnavailable(unsafe_store_message(_verdict(out)))
             asked = "NOLOCKDIR" in out and self._run_elevated is not None
             if asked:
                 assert self._run_elevated is not None
                 rc, out, err = self._run_elevated(
-                    self._shared_record_script(name, lock_id, operation)
+                    self._shared_record_script(name, lock_id, operation, durable)
                 )
                 if _verdict(out).startswith("UNSAFE"):
                     raise RemoteLockUnavailable(unsafe_store_message(_verdict(out)))
@@ -1095,7 +1146,8 @@ class RemoteLockManager:
             # elevated (raw+ssh under ssh_sudo), with no answer at all.
             refused = elevation_refused(rc, out, err, asked)
             if _verdict(out) == "ACQUIRED":
-                _register_for_cleanup(self, self._held_key(name, lock_id))
+                if not durable:
+                    _register_for_cleanup(self, self._held_key(name, lock_id))
                 return "acquired"
             # Twice in a row is the store; once can still be the race caught
             # between two tests of one directory, so one more attempt. The
@@ -1143,17 +1195,22 @@ class RemoteLockManager:
             f"with a concurrent release."
         )
 
-    def release_shared(self, name: str, lock_id: str) -> None:
+    def release_shared(self, name: str, lock_id: str, durable: bool = False) -> None:
         """Drop THIS holder's pin. Others keep theirs.
 
         The empty directories are tidied with rmdir, which fails harmlessly while
         another holder's file is still there -- so the last one out cleans up and
-        nobody else can remove a pin that is still held.
+        nobody else can remove a pin that is still held. The lock directory
+        likewise stays for as long as the other kind of record is in it.
+
+        ``durable`` drops the owed record of that id, which has no beat and
+        no exit cleanup to stop.
         """
         key = self._held_key(name, lock_id)
-        self._stop_heartbeat(key)
-        holder = shlex.quote(self._holder_file(name, lock_id))
-        holders = shlex.quote(self._holders_dir(name))
+        if not durable:
+            self._stop_heartbeat(key)
+        holder = shlex.quote(self._holder_file(name, lock_id, durable))
+        holders = shlex.quote(self._holders_dir(name, durable))
         lock = shlex.quote(self._lock_dir(name))
         script = (
             f"if rm -f {holder} 2>/dev/null; then "
@@ -1165,12 +1222,17 @@ class RemoteLockManager:
             rc, out, err = self._run_elevated(script)
         if rc != 0 or _verdict(out) != "RELEASED":
             logger.warning(
-                "Could not fully release the shared lock %r on the target: %s",
+                "Could not fully release the shared lock %r on the target: %s%s",
                 name,
                 err.strip() or out.strip(),
+                "; it stays owed, and is released by the next run that finds "
+                "it is no longer needed"
+                if durable
+                else "",
             )
             return
-        _unregister_for_cleanup(self, key)
+        if not durable:
+            _unregister_for_cleanup(self, key)
 
     def acquire_shared_persistent(
         self, name: str, lock_id: str, operation: str = ""
@@ -1515,6 +1577,16 @@ class RemoteLockManager:
                 records.setdefault(key, []).append((holder, age))
         return records
 
+    def owed_records(self) -> dict[str, list[tuple[Holder, Optional[int]]]]:
+        """Every owed pin on the target (``OWED_DIR_NAME``) with the age of
+        its record, keyed by the lock's real name. The age says when the pin
+        was last written, for a reader to show; it decides nothing."""
+        records: dict[str, list[tuple[Holder, Optional[int]]]] = {}
+        for kind, key, holder, age in self._scan()[2]:
+            if kind == "D":
+                records.setdefault(key, []).append((holder, age))
+        return records
+
     def _scan_holders(self) -> tuple[dict[str, list[Holder]], list[tuple[str, str]]]:
         live, dead, _records = self._scan()
         return live, dead
@@ -1538,7 +1610,6 @@ class RemoteLockManager:
         two encoded names, which contain no spaces by construction.
         """
         root = shlex.quote(self._root)
-        holders_dir = HOLDERS_DIR_NAME
         script = (
             MTIME_FUNCTIONS + f'printf "NOW %s\\n" "$(bbng_now {root})"; '
             # A lock root that exists but cannot be listed is not an empty one:
@@ -1549,16 +1620,22 @@ class RemoteLockManager:
             f"for d in {root}/*.lock; do "
             f'  [ -d "$d" ] || continue; '
             f'  n=$(basename "$d" .lock); '
-            f'  if [ -d "$d/{holders_dir}" ]; then '
-            f'    if [ ! -r "$d/{holders_dir}" ] || [ ! -x "$d/{holders_dir}" ]; then '
+            # Shared records of both kinds: H in holders, a pin while its
+            # holder beats, and D in owed, a pin at any age. A directory of
+            # either kind that cannot be listed is U: held, by what is unknown.
+            f"  s=0; "
+            f"  for t in H:{HOLDERS_DIR_NAME} D:{OWED_DIR_NAME}; do "
+            f'    c="$d/${{t#*:}}"; [ -d "$c" ] || continue; s=1; '
+            f'    if [ ! -r "$c" ] || [ ! -x "$c" ]; then '
             f'      printf "U %s\\n" "$n"; continue; fi; '
-            f'    for h in "$d"/{holders_dir}/*; do '
+            f'    for h in "$c"/*; do '
             f'      if [ -L "$h" ] || [ ! -f "$h" ]; then continue; fi; '
             f'      m=$(bbng_mtime "$h"); '
-            f'      printf "H %s %s %s " "$n" "${{m:-?}}" "$(basename "$h")"; '
+            f'      printf "%s %s %s %s " "${{t%%:*}}" "$n" "${{m:-?}}" "$(basename "$h")"; '
             f'      cat "$h" 2>/dev/null; printf "\\n"; '
             f"    done; "
-            f"  else "
+            f"  done; "
+            f'  if [ "$s" -eq 0 ]; then '
             f'    k=; for f in "$d"/{OWNER_PREFIX}*; do [ -f "$f" ] && [ ! -L "$f" ] && k=$f; done; '
             f'    if [ -n "$k" ]; then m=$(bbng_mtime "$k"); '
             f'    else k="$d/{LEGACY_INFO_NAME}"; m=$(bbng_mtime "$d/{HEARTBEAT_NAME}"); '
@@ -1623,7 +1700,7 @@ class RemoteLockManager:
                 )
                 unjudged.append(decode_name_for_display(dir_name))
                 continue
-            if not line or line[0] not in ("H", "X"):
+            if not line or line[0] not in ("H", "D", "X"):
                 continue
             parts = line.split(" ", 4)
             if len(parts) < 4:
@@ -1652,8 +1729,13 @@ class RemoteLockManager:
             # payload is unreadable the encoded name is all there is; the guard
             # checks for both, so such a lock still blocks.
             key = str(info.get("name") or decode_name_for_display(dir_name))
-            holder = Holder(dir_name, file_name, info)
+            holder = Holder(dir_name, file_name, info, durable=kind == "D")
             records.append((kind, key, holder, age))
+            if kind == "D":
+                # Owed: a pin whatever its age, which is never read as a
+                # verdict on it and so is never "unjudged" either.
+                live.setdefault(key, []).append(holder)
+                continue
             if age is not None and age > self._stale_after:
                 if kind == "H" and age > self._stale_after * DEAD_HOLDER_MULTIPLE:
                     dead.append((dir_name, file_name))
@@ -1772,11 +1854,12 @@ class RemoteLockManager:
                 f"so none of them can be cleared from here"
             )
         base = f"{self._root}/{holder.dir_name}.lock"
-        record = shlex.quote(f"{base}/{HOLDERS_DIR_NAME}/{holder.file_name}")
-        holders = shlex.quote(f"{base}/{HOLDERS_DIR_NAME}")
+        kind_dir = OWED_DIR_NAME if holder.durable else HOLDERS_DIR_NAME
+        record = shlex.quote(f"{base}/{kind_dir}/{holder.file_name}")
+        holders = shlex.quote(f"{base}/{kind_dir}")
         lock = shlex.quote(base)
         own_key = None
-        if holder.lock_id is not None:
+        if holder.lock_id is not None and not holder.durable:
             name = str(holder.info.get("name") or "")
             if name:
                 own_key = self._held_key(name, holder.lock_id)
@@ -1967,9 +2050,12 @@ def read_persisted_locks(manager: Any) -> dict[str, dict]:
         for holder in holders:
             lock_id = holder.lock_id
             key = "parent_locks" if str(lock_id or "").startswith("p:") else "locks"
-            entry.setdefault(key, []).append(
-                lock_id.removeprefix("p:") if lock_id else "unknown"
-            )
+            shown = lock_id.removeprefix("p:") if lock_id else "unknown"
+            # A pin a running backup owes has two records, the owed one and
+            # its holder's: one pin, listed once. Records that cannot be
+            # read are each their own: nothing says two of them are one.
+            if lock_id is None or shown not in entry.setdefault(key, []):
+                entry.setdefault(key, []).append(shown)
     return locks
 
 
@@ -2037,6 +2123,7 @@ def release_persisted_locks(
         ids = {str(x) for x in wanted.get("locks", [])}
         ids |= {f"p:{x}" for x in wanted.get("parent_locks", [])}
         released: dict[str, list[str]] = {}
+        stayed: set[str] = set()
         still_held = False
         for holder in live.get(f"{SNAPSHOT_LOCK_PREFIX}{snapshot}", []):
             lock_id = holder.lock_id
@@ -2055,11 +2142,22 @@ def release_persisted_locks(
                 # still tried: one directory root made does not keep the rest.
                 kept.append(why)
                 still_held = True
+                if lock_id is not None:
+                    stayed.add(lock_id)
                 continue
             key = "parent_locks" if str(lock_id or "").startswith("p:") else "locks"
-            released.setdefault(key, []).append(
-                lock_id.removeprefix("p:") if lock_id else "unknown"
-            )
+            shown = lock_id.removeprefix("p:") if lock_id else "unknown"
+            if lock_id is None or shown not in released.setdefault(key, []):
+                released.setdefault(key, []).append(shown)
+        # A pin with two records, one of which stayed, is still a pin: it is
+        # not counted among the released.
+        for lock_id in stayed:
+            key = "parent_locks" if lock_id.startswith("p:") else "locks"
+            shown = lock_id.removeprefix("p:")
+            if shown in released.get(key, []):
+                released[key].remove(shown)
+                if not released[key]:
+                    del released[key]
         yield snapshot, released, still_held
     if kept:
         raise RemoteLockUnavailable(
@@ -2537,30 +2635,37 @@ class LocalLockManager(RemoteLockManager):
     # ---------------------------------------------------- the shared record
 
     def _record_shared(
-        self, name: str, lock_id: str, operation: str
+        self, name: str, lock_id: str, operation: str, durable: bool = False
     ) -> tuple[int, str, str]:
         try:
-            line = self._record_shared_here(name, lock_id, operation)
+            line = self._record_shared_here(name, lock_id, operation, durable)
         except _StoreVerdict as v:
             line = v.line
         return 0, line + "\n", ""
 
-    def _record_shared_here(self, name: str, lock_id: str, operation: str) -> str:
+    def _record_shared_here(
+        self, name: str, lock_id: str, operation: str, durable: bool = False
+    ) -> str:
         """``_shared_record_script`` against descriptors. The record is
         opened ``O_NOFOLLOW`` and truncated in place -- it exists already at
         every beat -- so unlike the shell's remove-and-recreate it is never
         absent, and a planted link or FIFO fails the open in the kernel."""
         from .. import __util__
 
-        payload = self._shared_payload(name, lock_id, operation)
-        holders_path = self._holders_dir(name)
-        holder_path = self._holder_file(name, lock_id)
+        payload = self._shared_payload(name, lock_id, operation, durable)
+        holders_path = self._holders_dir(name, durable)
+        holder_path = self._holder_file(name, lock_id, durable)
         fd = self._open_store(create=True)
         try:
             fd = self._open_below(
                 fd, f"{encode_name(name)}.lock", self._lock_dir(name), create=True
             )
-            fd = self._open_below(fd, HOLDERS_DIR_NAME, holders_path, create=True)
+            fd = self._open_below(
+                fd,
+                OWED_DIR_NAME if durable else HOLDERS_DIR_NAME,
+                holders_path,
+                create=True,
+            )
         except _StoreVerdict as v:
             # The store is there and writable; a directory under it that is
             # not there to make the next one in was removed by a concurrent
@@ -2574,7 +2679,7 @@ class LocalLockManager(RemoteLockManager):
                 return "NOLOCKDIR"
             try:
                 record = __util__.open_regular_nofollow(
-                    encode_name(str(lock_id)), dir_fd=holders_fd
+                    self._record_name(lock_id, durable), dir_fd=holders_fd
                 )
             except OSError as e:
                 if e.errno == errno.ELOOP:
@@ -2780,8 +2885,15 @@ def record_pin(
     where: str = "destination",
     noun: str = "snapshot",
     opt_out: str = "pass --skip-remote-lock",
+    durable: bool = False,
 ) -> None:
     """Write or drop THIS holder's pin on ``snapshot`` in the target's lock store.
+
+    ``durable`` is for the source of a backup: besides this holder's record,
+    which lives as long as the process, the pin is written among the owed
+    pins (``OWED_DIR_NAME``), where it stays until it is released here. The
+    owed record is written first and removed last, so there is no moment at
+    which a pin that is owed is held by a beat alone.
 
     ``manager`` is a ``RemoteLockManager`` or a zero-argument callable that
     builds one.
@@ -2822,18 +2934,36 @@ def record_pin(
         if callable(manager):
             manager = manager()
         if lock_state:
+            if durable:
+                manager.acquire_shared(name, holder_id, str(lock_id), durable=True)
             if not manager.holds_shared(name, holder_id):
                 manager.acquire_shared_persistent(name, holder_id, str(lock_id))
         else:
             manager.release_shared(name, holder_id)
+            if durable:
+                manager.release_shared(name, holder_id, durable=True)
     except Exception as exc:  # noqa: BLE001 - reported, never silently passed
-        if lock_state and _read_only(manager):
+        if lock_state and not durable and _read_only(manager):
+            # Not for the source of a backup: a pin it owes and could not
+            # write is a snapshot nothing keeps for the target that failed.
             read_only_notice(
                 snapshot_lock_name(snapshot),
                 where,
                 getattr(manager, "location", where),
             )
             return
+        if lock_state and durable:
+            # Not waived by ``skip_remote_lock``: this pin is the one thing
+            # that keeps the snapshot on the source until its target holds
+            # it, and a transfer that fails without it leaves a snapshot the
+            # next prune removes.
+            raise __util__.AbortError(
+                f"Could not lock {snapshot_lock_name(snapshot)} on this "
+                f"{where}: {reason_of(exc)}. The pin keeps the {noun} there "
+                f"until the target it is being sent to holds it, so it is not "
+                f"sent without one. Make the lock directory writable by the "
+                f"account that connects."
+            ) from exc
         if lock_state and not skip_remote_lock:
             raise __util__.AbortError(
                 f"Could not lock {snapshot_lock_name(snapshot)} on this "
@@ -2852,6 +2982,15 @@ def record_pin(
                 snapshot_lock_name(snapshot),
                 where,
                 exc,
+            )
+        elif durable:
+            logger.warning(
+                "Could not clear the lock for %s on this %s (%s). It stays "
+                "owed until a run that finds the %s at its target clears it.",
+                snapshot_lock_name(snapshot),
+                where,
+                exc,
+                noun,
             )
         else:
             logger.warning(

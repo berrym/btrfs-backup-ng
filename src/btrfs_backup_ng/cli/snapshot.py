@@ -7,11 +7,13 @@ import time
 from .. import __util__, endpoint
 from ..__logger__ import add_file_handler, create_logger
 from ..config import ConfigError, find_config_file, load_config
+from ..core import remote_source
 from .common import (
     apply_config_verbosity,
     btrfs_debug_enabled,
     dry_run_snapshot_dir_problems,
     local_volume_path,
+    open_remote_source,
     create_snapshot_dir,
     get_log_level,
     get_timestamp_format,
@@ -108,26 +110,31 @@ def execute_snapshot(args: argparse.Namespace) -> int:
             }
 
             # Prepare source endpoint
-            source_path = local_volume_path(volume, "`snapshot`")
+            if remote_source.is_remote(volume):
+                source_endpoint, _present = open_remote_source(
+                    volume, endpoint_kwargs, create=True
+                )
+            else:
+                source_path = local_volume_path(volume, "`snapshot`")
 
-            # The source and an absolute snapshot_dir must already exist; only
-            # what lies below them is created. See create_snapshot_dir.
-            full_snapshot_dir = create_snapshot_dir(
-                volume.snapshot_dir,
-                source_path,
-                subvolume=volume.snapshot_dir_subvolume,
-            )
+                # The source and an absolute snapshot_dir must already exist;
+                # only what lies below them is created. See create_snapshot_dir.
+                full_snapshot_dir = create_snapshot_dir(
+                    volume.snapshot_dir,
+                    source_path,
+                    subvolume=volume.snapshot_dir_subvolume,
+                )
 
-            source_kwargs = dict(endpoint_kwargs)
-            source_kwargs["path"] = full_snapshot_dir
-            source_kwargs["snapshot_folder"] = str(full_snapshot_dir)
+                source_kwargs = dict(endpoint_kwargs)
+                source_kwargs["path"] = full_snapshot_dir
+                source_kwargs["snapshot_folder"] = str(full_snapshot_dir)
 
-            source_endpoint = endpoint.choose_endpoint(
-                str(source_path),
-                source_kwargs,
-                source=True,
-            )
-            source_endpoint.prepare()
+                source_endpoint = endpoint.choose_endpoint(
+                    str(source_path),
+                    source_kwargs,
+                    source=True,
+                )
+                source_endpoint.prepare()
 
             # Create snapshot
             snapshot = source_endpoint.snapshot()
