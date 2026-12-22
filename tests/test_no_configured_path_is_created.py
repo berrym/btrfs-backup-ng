@@ -108,6 +108,7 @@ REGISTRY: dict[str, tuple[str, ...]] = {
     "core/migrate.py::HistoryMigration.prepare": (BELOW,),
     "core/migrate.py::HistoryMigration._received": (BELOW,),
     "core/operations.py::_snapper_prepare_slot": (BELOW,),
+    "core/remote_source.py::ensure_snapshot_dir": (BELOW,),
     "endpoint/common.py::Endpoint.snapshot": (BELOW,),
     "endpoint/local.py::LocalEndpoint._prepare": (BELOW,),
     # The one ``mkdir`` every lock script makes a directory with
@@ -160,6 +161,7 @@ REGISTRY: dict[str, tuple[str, ...]] = {
     "endpoint/raw.py::_check_remote_listing": (MESSAGE,),
     "endpoint/raw.py::SSHRawEndpoint._prepare": (MESSAGE, MESSAGE),
     "endpoint/ssh.py::SSHEndpoint._require_remote_destination": (MESSAGE,),
+    "core/remote_source.py::_not_creatable": (MESSAGE,),
     "sshutil/lock.py::elevation_refused_message": (MESSAGE,),
 }
 

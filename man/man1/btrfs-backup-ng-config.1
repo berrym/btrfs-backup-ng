@@ -335,11 +335,21 @@ name a directory and a subvolume on that host; an absolute global
 \fBsnapshot_dir\fR is a directory of this machine and is not inherited, so the
 volume names its own. \fBsource = "snapper"\fR is refused.
 .PP
-\fBlist\fR and \fBstatus\fR read such a volume on its host. \fBrun\fR,
-\fBsnapshot\fR, \fBtransfer\fR, \fBprune\fR, \fBestimate --volume\fR,
+\fBrun\fR, \fBsnapshot\fR, \fBtransfer\fR, \fBprune\fR,
+\fBestimate --volume\fR, \fBlist\fR and \fBstatus\fR work on such a
+volume over ssh: the snapshot is taken on its host, sent from there and pruned
+there. Its targets are a local btrfs directory, \fBraw://\fR and
+\fBraw+ssh://\fR; an \fBssh://\fR target is refused for it by name.
 \fBmigrate-history\fR and \fBrestore --in-place\fR work on this machine's
-filesystem only: they refuse it by name, go on with the other volumes and exit
-non-zero. \fBconfig validate\fR exits 2 for it and \fBdoctor\fR warns.
+filesystem only and refuse it.
+.PP
+The snapshot directory is created on that host only below the volume, or below
+an absolute \fBsnapshot_dir\fR that exists, by the account that connects.
+The pins of its snapshots are kept in \fB.btrfs-backup-ng.locks\fR inside it
+and outlive the run; that account must be able to write it. A run refuses
+before it takes a snapshot when it cannot, and names the commands that fix it.
+\fBconfig validate\fR opens no connection and lists such volumes as not
+examined; \fBdoctor\fR asks the host.
 .SS Raw targets
 Raw targets write btrfs send streams to files instead of using btrfs receive.
 This enables backups to non-btrfs filesystems with optional compression and

@@ -36,6 +36,7 @@ from ..notifications import (
 )
 from ..retention import RetentionError, extract_timestamp
 from ..transaction import set_transaction_log
+from ..core import remote_source
 from .common import (
     apply_config_verbosity,
     assert_target_mounted,
@@ -55,6 +56,8 @@ from .common import (
     btrfs_debug_enabled,
     dry_run_snapshot_dir_problems,
     local_volume_path,
+    refuse_remote_to_remote,
+    open_remote_source,
     create_snapshot_dir,
 )
 from .prune import (
@@ -472,6 +475,8 @@ def _dry_run(config: Config) -> int:
                         "       Retention: WOULD FAIL -- policy keeps only the latest "
                         "backup (run `prune --force` to prune it deliberately)"
                     )
+            for problem in remote_source.unserved_targets(volume):
+                print(f"    WOULD BE REFUSED -- {problem}")
         else:
             print("  Targets: (none)")
         print("")
@@ -540,26 +545,44 @@ def _backup_volume(
 
     # Prepare source endpoint
     try:
-        source_path = local_volume_path(volume, "`run`")
+        if remote_source.is_remote(volume):
+            # With no target that is served, a snapshot would be taken on
+            # every run for nothing to receive, and none ever pruned.
+            unserved = remote_source.unserved_targets(volume)
+            if unserved and len(unserved) == len(volume.targets):
+                raise __util__.AbortError(
+                    f"{unserved[0]} None of the targets of {volume.path} is "
+                    "served, so no snapshot of it was taken."
+                )
+            # A volume on another host: everything is asked of that host,
+            # and the same rule holds there, the volume and an absolute
+            # snapshot_dir must exist and only what lies below is created.
+            source_endpoint, _present = open_remote_source(
+                volume, endpoint_kwargs, create=True
+            )
+        else:
+            source_path = local_volume_path(volume, "`run`")
 
-        # Set up snapshot directory. The source and an absolute snapshot_dir
-        # must already exist; only what lies below them is created. See
-        # create_snapshot_dir.
-        full_snapshot_dir = create_snapshot_dir(
-            volume.snapshot_dir, source_path, subvolume=volume.snapshot_dir_subvolume
-        )
+            # Set up snapshot directory. The source and an absolute
+            # snapshot_dir must already exist; only what lies below them is
+            # created. See create_snapshot_dir.
+            full_snapshot_dir = create_snapshot_dir(
+                volume.snapshot_dir,
+                source_path,
+                subvolume=volume.snapshot_dir_subvolume,
+            )
 
-        source_kwargs = dict(endpoint_kwargs)
-        source_kwargs["path"] = full_snapshot_dir
-        # Set snapshot_folder - use absolute path for external snapshot directories
-        source_kwargs["snapshot_folder"] = str(full_snapshot_dir)
+            source_kwargs = dict(endpoint_kwargs)
+            source_kwargs["path"] = full_snapshot_dir
+            # Set snapshot_folder - use absolute path for external snapshot directories
+            source_kwargs["snapshot_folder"] = str(full_snapshot_dir)
 
-        source_endpoint = endpoint.choose_endpoint(
-            str(source_path),
-            source_kwargs,
-            source=True,
-        )
-        source_endpoint.prepare()
+            source_endpoint = endpoint.choose_endpoint(
+                str(source_path),
+                source_kwargs,
+                source=True,
+            )
+            source_endpoint.prepare()
         logger.debug("Source endpoint ready: %s", source_endpoint)
 
     except Exception as e:
@@ -614,6 +637,7 @@ def _backup_volume(
             # entirely -- an unmounted USB raw target with require_mount = true
             # was written to the root filesystem and reported as a success.
             assert_target_mounted(target.path, target.require_mount)
+            refuse_remote_to_remote(volume, target)
 
             dest_kwargs = dict(endpoint_kwargs)
             thread_ssh_target_config(dest_kwargs, target)

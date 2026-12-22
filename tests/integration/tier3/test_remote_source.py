@@ -1,4 +1,4 @@
-"""A volume on another host, read through the installed CLI.
+"""A volume on another host, read and backed up through the installed CLI.
 
 The source of these cells is the remote btrfs host: a subvolume there, with
 snapshots taken there. This machine holds nothing of it, which is the point.
@@ -20,12 +20,22 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
-from .conftest import REMOTE_SPEC, remote_sh, requires_remote, sh
+from .conftest import (
+    RAW_REMOTE_SPEC,
+    REMOTE_SPEC,
+    raw_remote_sh,
+    remote_sh,
+    requires_local,
+    requires_remote,
+    sh,
+)
 
 pytestmark = [pytest.mark.tier3, requires_remote]
 
@@ -281,40 +291,437 @@ class TestTheSubvolumeTheConfigurationNames:
         assert "no subvolume could be read there" in said
 
 
-class TestWhatWorksOnThisMachineOnly:
-    @pytest.mark.parametrize("command", ["snapshot", "transfer", "prune"])
-    def test_it_is_refused_and_the_host_is_as_it_was(self, far, command):
-        before = far.there()
-        config = far.config(
-            far.volume("vol", more=f'snapshot_dir = "{far.base}/snaps"')
-            + f'[[volumes.targets]]\npath = "{far.tmp}"\n'
-        )
-        rc, said = far.cli(config, command)
-        assert rc == 1, said
-        assert f"`{command}` works on this machine's filesystem only" in said
-        assert far.there() == before
-        # `prune` prunes targets too: nothing of the target was opened.
-        assert not [p for p in far.tmp.iterdir() if p.name != "config.toml"]
-        _nothing_of_it_here(far)
-
-    def test_validate_does_not_call_it_usable(self, far):
+class TestValidate:
+    def test_it_says_the_volume_was_not_examined(self, far):
         config = far.config(
             far.volume("vol", more=f'snapshot_dir = "{far.base}/snaps"')
             + f'[[volumes.targets]]\npath = "{far.tmp}"\n'
         )
         rc, said = far.cli(config, "config", "validate")
-        assert rc == 2, said
-        assert "All enabled volumes look usable" not in said
+        assert rc == 0, said
+        assert "look usable" not in said
+        assert "Not examined: 1 volume(s) on another host" in said
 
-    def test_run_refuses_it_and_takes_no_snapshot_anywhere(self, far):
-        before = far.there()
-        config = far.config(
-            far.volume("vol", more=f'snapshot_dir = "{far.base}/snaps"')
-            + f'[[volumes.targets]]\npath = "{far.tmp}"\n'
+
+# --- backing it up ----------------------------------------------------------
+
+LOCKS = ".btrfs-backup-ng.locks"
+
+
+@dataclass
+class Source:
+    """A volume on the remote host that the ssh account owns, and what its
+    backups are sent to on this machine."""
+
+    base: str
+    tmp: Path
+
+    @property
+    def url(self) -> str:
+        return f"ssh://{REMOTE_SPEC}{self.base}/vol"
+
+    def config(
+        self, *targets: str, snapshot_dir: str = ".snaps", more: str = ""
+    ) -> Path:
+        path = self.tmp / "config.toml"
+        text = (
+            f'[[volumes]]\npath = "{self.url}"\nsnapshot_prefix = "far-"\n'
+            f'ssh_sudo = true\nsnapshot_dir = "{snapshot_dir}"\n{more}\n'
         )
-        rc, said = far.cli(config, "run")
+        for target in targets:
+            text += f'[[volumes.targets]]\npath = "{target}"\n'
+        path.write_text(text)
+        return path
+
+    def cli(self, config: Path, *args: str):
+        exe = os.environ.get("BBNG_TEST_CLI") or shutil.which("btrfs-backup-ng")
+        assert exe, "btrfs-backup-ng is not on PATH; set BBNG_TEST_CLI"
+        env = {**os.environ, "COLUMNS": "250"}
+        done = sh([exe, "-c", str(config), *args], env=env)
+        return done.returncode, " ".join((done.stdout + done.stderr).split())
+
+    def snapshots(self, where: str = "vol/.snaps") -> list[str]:
+        done = remote_sh(f"ls '{self.base}/{where}' 2>/dev/null")
+        return sorted(done.stdout.split())
+
+    def records(self, where: str = "vol/.snaps") -> list[str]:
+        """Every pin record in the lock store, as ``snapshot kind``."""
+        done = remote_sh(
+            f"cd '{self.base}/{where}/{LOCKS}' 2>/dev/null && "
+            "find . -mindepth 3 -type f | sort"
+        )
+        found = []
+        for line in done.stdout.split():
+            _dot, lock, kind, record = line.split("/")
+            name = lock[len("snap-") :].rsplit("-", 1)[0]
+            parent = "parent " if record.startswith("p_") else ""
+            found.append(f"{name} {parent}{kind}")
+        return found
+
+    def write(self, name: str, text: str) -> None:
+        done = remote_sh(f"printf %s '{text}' > '{self.base}/vol/{name}'")
+        assert done.returncode == 0, done.stderr
+
+    def sending(self) -> list[str]:
+        """The btrfs sends of this volume running on the host."""
+        done = remote_sh(f"pgrep -af 'btrfs send.*{self.base}/' | grep -v pgrep")
+        return done.stdout.splitlines()
+
+
+def _source_down(base: str) -> None:
+    # By path, deepest first, as the rig's own teardown: nothing is decided
+    # from a listing of the filesystem.
+    remote_sh(
+        f"for d in $(find '{base}' -maxdepth 4 -type d 2>/dev/null | tac); do "
+        f'sudo -n btrfs subvolume delete "$d" >/dev/null 2>&1 || true; done; '
+        f"rm -rf '{base}'"
+    )
+
+
+@pytest.fixture
+def source(tmp_path):
+    """``vol``, a subvolume the ssh account made and owns, with a file in
+    it. btrfs alone is elevated on the host, as the README's rule has it."""
+    home = remote_sh("echo $HOME").stdout.strip()
+    assert home.startswith("/"), "no home on the remote host"
+    base = f"{home}/bbng-tier3-backup"
+    _source_down(base)
+    try:
+        for step in (
+            f"mkdir -p '{base}'",
+            f"btrfs subvolume create '{base}/vol'",
+            f"printf one > '{base}/vol/file'",
+        ):
+            done = remote_sh(step)
+            assert done.returncode == 0, f"{step}: {done.stderr}"
+        yield Source(base=base, tmp=tmp_path)
+    finally:
+        _source_down(base)
+        left = remote_sh(f"ls -d '{base}' 2>/dev/null").stdout.strip()
+        assert not left, f"left on the remote host: {left}"
+
+
+def _streams(raw: Path) -> list[str]:
+    return sorted(p.name for p in raw.glob("far-*.btrfs"))
+
+
+class TestBackingItUp:
+    def test_run_snapshots_it_there_and_sends_it_here(self, source):
+        raw = source.tmp / "raw"
+        raw.mkdir()
+        config = source.config(f"raw://{raw}")
+        rc, said = source.cli(config, "run")
+        assert rc == 0, said
+        (first,) = source.snapshots()
+        assert _streams(raw) == [f"{first}.btrfs"]
+        source.write("file", "two")
+        rc, said = source.cli(config, "run")
+        assert rc == 0, said
+        assert len(source.snapshots()) == 2
+        assert _streams(raw) == [f"{name}.btrfs" for name in source.snapshots()]
+        # The second went as an increment on the first.
+        sizes = [(raw / name).stat().st_size for name in _streams(raw)]
+        assert "parent" in said and all(size > 0 for size in sizes)
+        # Every pin was released by the run that completed the transfer.
+        assert source.records() == []
+        assert not Path(source.base).exists(), "the volume was resolved here"
+
+    @requires_local
+    def test_a_local_btrfs_target_receives_what_the_volume_holds(self, source):
+        from .conftest import loop_fs_down, loop_fs_up
+
+        mount = loop_fs_up("far")
+        try:
+            target = mount / "backup"
+            target.mkdir()
+            config = source.config(str(target))
+            rc, said = source.cli(config, "run")
+            assert rc == 0, said
+            source.write("file", "two")
+            rc, said = source.cli(config, "run")
+            assert rc == 0, said
+            first, second = source.snapshots()
+            assert (target / first / "file").read_text() == "one"
+            assert (target / second / "file").read_text() == "two"
+            assert source.records() == []
+        finally:
+            loop_fs_down("far")
+
+    def test_snapshot_transfer_and_prune_each_work_on_it(self, source):
+        raw = source.tmp / "raw"
+        raw.mkdir()
+        keep_none = (
+            '[volumes.retention]\nmin = "1s"\nhourly = 0\ndaily = 0\n'
+            "weekly = 0\nmonthly = 0\nyearly = 0\n"
+        )
+        config = source.config(f"raw://{raw}", more=keep_none)
+        for _ in range(2):
+            rc, said = source.cli(config, "snapshot")
+            assert rc == 0, said
+            time.sleep(1.1)
+        taken = source.snapshots()
+        assert len(taken) == 2 and _streams(raw) == []
+        rc, said = source.cli(config, "transfer")
+        assert rc == 0, said
+        assert _streams(raw) == [f"{name}.btrfs" for name in taken]
+        time.sleep(2)
+        rc, said = source.cli(config, "prune", "--force", "--yes")
+        assert rc == 0, said
+        # The newest is what the next increment is sent on; the rest went.
+        assert source.snapshots() == [taken[-1]]
+
+    def test_two_at_once_take_two_snapshots_under_two_names(self, source):
+        """The name is made free under the store's lock, on the host."""
+        config = source.config()
+        exe = os.environ.get("BBNG_TEST_CLI") or shutil.which("btrfs-backup-ng")
+        running = [
+            subprocess.Popen(
+                [exe, "-c", str(config), "snapshot"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            for _ in range(3)
+        ]
+        said = [process.communicate(timeout=300)[0] for process in running]
+        assert [process.returncode for process in running] == [0, 0, 0], said
+        assert len(source.snapshots()) == 3
+        assert source.records() == []
+
+    def test_a_target_on_another_host_is_refused_and_the_other_served(self, source):
+        raw = source.tmp / "raw"
+        raw.mkdir()
+        elsewhere = f"ssh://{REMOTE_SPEC}{source.base}/received"
+        config = source.config(f"raw://{raw}", elsewhere)
+        rc, said = source.cli(config, "run")
         assert rc != 0, said
-        assert "`run` works on this machine's filesystem only" in said
-        assert far.there() == before
-        assert not [p for p in far.tmp.iterdir() if p.name != "config.toml"]
-        _nothing_of_it_here(far)
+        assert f"{elsewhere} is a target on another host" in said
+        assert "is not supported yet" in said
+        (taken,) = source.snapshots()
+        assert _streams(raw) == [f"{taken}.btrfs"]
+        assert remote_sh(f"ls '{source.base}'").stdout.split() == ["vol"]
+
+
+class TestATransferThatFailed:
+    """The target is made immutable, which stops root as well."""
+
+    @pytest.fixture
+    def raw(self, source):
+        from .conftest import RIG_ROOT
+
+        raw = RIG_ROOT / "far-raw"
+        shutil.rmtree(raw, ignore_errors=True)
+        raw.mkdir(parents=True)
+        yield raw
+        sh(["chattr", "-i", str(raw)])
+        shutil.rmtree(raw, ignore_errors=True)
+
+    def _fail_one(self, source, raw) -> tuple[Path, str, str]:
+        config = source.config(f"raw://{raw}")
+        rc, said = source.cli(config, "run")
+        assert rc == 0, said
+        (first,) = source.snapshots()
+        done = sh(["chattr", "+i", str(raw)])
+        if done.returncode != 0:
+            pytest.skip(f"no immutable flag on {raw}: {done.stderr.strip()}")
+        time.sleep(1.1)
+        rc, said = source.cli(config, "run")
+        assert rc != 0, said
+        second = source.snapshots()[-1]
+        assert _streams(raw) == [f"{first}.btrfs"]
+        return config, first, second
+
+    def test_its_snapshot_stays_pinned_after_the_run_has_ended(self, source, raw):
+        _config, first, second = self._fail_one(source, raw)
+        assert source.records() == [f"{first} parent owed", f"{second} owed"]
+
+    def test_prune_keeps_what_is_owed(self, source, raw):
+        _config, first, second = self._fail_one(source, raw)
+        keep_none = (
+            '[volumes.retention]\nmin = "1s"\nhourly = 0\ndaily = 0\n'
+            "weekly = 0\nmonthly = 0\nyearly = 0\n"
+        )
+        # A third, owed to nothing, so that there is something to prune.
+        rc, said = source.cli(source.config(more=keep_none), "snapshot")
+        assert rc == 0, said
+        time.sleep(2)
+        third = source.snapshots()[-1]
+        source.cli(source.config(more=keep_none), "prune", "--force", "--yes")
+        left = source.snapshots()
+        assert first in left and second in left, left
+        assert left in ([first, second], [first, second, third])
+
+    def test_the_next_run_sends_it_and_owes_nothing(self, source, raw):
+        config, first, second = self._fail_one(source, raw)
+        sh(["chattr", "-i", str(raw)], check=True)
+        time.sleep(1.1)
+        rc, said = source.cli(config, "run")
+        assert rc == 0, said
+        assert _streams(raw) == [f"{name}.btrfs" for name in source.snapshots()]
+        assert len(_streams(raw)) == 3
+        assert source.records() == []
+
+    def test_a_pin_on_a_snapshot_the_target_holds_is_released_by_the_next_run(
+        self, source, raw
+    ):
+        """A run that delivered a snapshot and died before it released the
+        pin leaves one no transfer will ever release: the snapshot is at the
+        target and is not sent again. The next run finds it there."""
+        config, first, second = self._fail_one(source, raw)
+        store = f"{source.base}/vol/.snaps/{LOCKS}"
+        planted = remote_sh(
+            f"cd '{store}' && from=$(ls -d snap-{second}-*.lock) && "
+            f"to=$(ls -d snap-{first}-*.lock) && "
+            "record=$(ls $from/owed | grep -v '^p_') && "
+            f"sed 's/snap-{second}/snap-{first}/' $from/owed/$record "
+            "> $to/owed/$record"
+        )
+        assert planted.returncode == 0, planted.stderr
+        assert sorted(source.records()) == [
+            f"{first} owed",
+            f"{first} parent owed",
+            f"{second} owed",
+        ]
+        sh(["chattr", "-i", str(raw)], check=True)
+        # `transfer` takes no snapshot: what it sends is the one that failed.
+        rc, said = source.cli(config, "transfer")
+        assert rc == 0, said
+        assert _streams(raw) == [f"{first}.btrfs", f"{second}.btrfs"]
+        assert source.records() == []
+
+    def test_doctor_shows_it_and_removes_one_owed_to_a_target_that_is_gone(
+        self, source, raw
+    ):
+        config, first, second = self._fail_one(source, raw)
+        rc, said = source.cli(config, "doctor")
+        assert f"Pin owed on {second}" in said
+        assert f"Parent pin owed on {first}" in said
+        assert "which is not a target of" not in said
+        other = source.tmp / "other"
+        other.mkdir()
+        renamed = source.config(f"raw://{other}")
+        rc, said = source.cli(renamed, "doctor")
+        assert said.count("which is not a target of") == 2, said
+        assert len(source.records()) == 2
+        source.cli(renamed, "doctor", "--fix")
+        assert source.records() == []
+
+
+class TestASnapshotDirectoryThatIsRoots:
+    """Made with btrfs, the one thing elevated on the host: a subvolume
+    created under sudo is root's."""
+
+    def _roots(self, source, *names: str) -> None:
+        for name in names:
+            done = remote_sh(f"sudo -n btrfs subvolume create '{source.base}/{name}'")
+            assert done.returncode == 0, done.stderr
+
+    def test_a_directory_it_may_not_make_is_named_and_nothing_made(self, source):
+        self._roots(source, "rs")
+        config = source.config(snapshot_dir=f"{source.base}/rs")
+        rc, said = source.cli(config, "run")
+        assert rc != 0, said
+        path = f"{source.base}/rs/vol"
+        assert f"may not create it below {source.base}/rs" in said
+        assert f"mkdir -p {path}; chown" in said and f"chmod 700 {path}" in said
+        assert source.snapshots("rs") == []
+
+    def test_a_store_it_may_not_write_stops_it_before_the_snapshot(self, source):
+        self._roots(source, "rs", "rs/vol")
+        config = source.config(snapshot_dir=f"{source.base}/rs")
+        rc, said = source.cli(config, "run")
+        assert rc != 0, said
+        store = f"{source.base}/rs/vol/{LOCKS}"
+        assert "No snapshot of" in said and f"mkdir {store}" in said
+        assert "a snapshot that could not be pinned is not taken" in said
+        assert source.snapshots("rs/vol") == []
+        rc, said = source.cli(config, "doctor")
+        assert "would be refused before its snapshot is taken" in said
+
+    def test_with_the_lock_directory_given_to_the_account_it_runs(self, source):
+        """What the refusal asks an administrator for. Made here as a
+        subvolume the account owns, since btrfs is what can be elevated:
+        the store needs a directory that is the account's, of any kind."""
+        self._roots(source, "rs", "rs/vol")
+        store = f"{source.base}/rs/vol/{LOCKS}"
+        for step in (
+            f"btrfs subvolume create '{source.base}/seed'",
+            f"chmod 700 '{source.base}/seed'",
+            f"sudo -n btrfs subvolume snapshot '{source.base}/seed' '{store}'",
+        ):
+            done = remote_sh(step)
+            assert done.returncode == 0, f"{step}: {done.stderr}"
+        raw = source.tmp / "raw"
+        raw.mkdir()
+        config = source.config(f"raw://{raw}", snapshot_dir=f"{source.base}/rs")
+        rc, said = source.cli(config, "run")
+        assert rc == 0, said
+        (taken,) = [n for n in source.snapshots("rs/vol") if n.startswith("far-")]
+        assert _streams(raw) == [f"{taken}.btrfs"]
+        rc, said = source.cli(config, "doctor")
+        assert "would be refused" not in said
+
+
+class TestARunThatIsInterrupted:
+    """The send runs on the host, started over ssh from here. A run that is
+    told to stop must not leave it running there."""
+
+    @pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGHUP"])
+    @pytest.mark.parametrize("kind", ["raw", "raw+ssh"])
+    def test_no_send_is_left_on_the_host(self, source, kind, signal_name):
+        import signal
+
+        if kind == "raw+ssh":
+            if not RAW_REMOTE_SPEC:
+                pytest.skip("BBNG_TEST_RAW_SSH_HOST is not set")
+            home = raw_remote_sh('printf %s "$HOME"').stdout.strip()
+            assert home.startswith("/")
+            there = f"{home}/bbng-tier3-far-raw"
+            raw_remote_sh(f"rm -rf '{there}'; mkdir -p '{there}'")
+            target = f"raw+ssh://{RAW_REMOTE_SPEC}{there}"
+        else:
+            local = source.tmp / "raw"
+            local.mkdir()
+            target = f"raw://{local}"
+        try:
+            done = remote_sh(
+                f"head -c 400000000 /dev/urandom > '{source.base}/vol/big'", 600
+            )
+            assert done.returncode == 0, done.stderr
+            config = source.config(target)
+            exe = os.environ.get("BBNG_TEST_CLI") or shutil.which("btrfs-backup-ng")
+            run = subprocess.Popen(
+                [exe, "-c", str(config), "run"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            deadline = time.monotonic() + 120
+            while not source.sending():
+                assert run.poll() is None, run.communicate()[0]
+                assert time.monotonic() < deadline, "the send never started"
+                time.sleep(0.3)
+            run.send_signal(getattr(signal, signal_name))
+            said = run.communicate(timeout=120)[0]
+            assert run.returncode != 0, said
+            deadline = time.monotonic() + 15
+            while source.sending() and time.monotonic() < deadline:
+                time.sleep(0.5)
+            assert source.sending() == [], "a send was left running on the host"
+            # The snapshot it was sending is still owed to the target.
+            (taken,) = source.snapshots()
+            assert source.records() == [f"{taken} owed"]
+            if kind == "raw+ssh":
+                # Command lines, not pids: the shell asking is itself one
+                # that names the path, and is told apart by its `grep`.
+                left = raw_remote_sh(
+                    f"ps -axo pid=,command= | grep -F '{there}' | grep -v grep"
+                ).stdout
+                assert left.strip() == "", left
+                listed = raw_remote_sh(f"ls -A '{there}'").stdout.split()
+                assert not [n for n in listed if n.endswith(".btrfs")], listed
+            else:
+                assert _streams(local) == []
+        finally:
+            if kind == "raw+ssh":
+                raw_remote_sh(f"rm -rf '{there}'")

@@ -419,6 +419,15 @@ def _compressed_send_script(remote_send: str, compressor: str) -> str:
 #: performance target.
 STALL_TIMEOUT_SECONDS = 900
 
+#: The exclusive lock, in the lock store of a volume on another host, under
+#: which a new snapshot's name is made free and the snapshot created.
+SNAPSHOT_NAME_LOCK = "snapshot"
+
+#: How long a run waits for another run's snapshot of the same volume to be
+#: created before it gives up. Creating one takes a moment; the wait is for
+#: two timers that fire together, not for a queue.
+SNAPSHOT_LOCK_WAIT = 60.0
+
 
 class SSHEndpoint(Endpoint):
     """SSH-based endpoint for remote operations.
@@ -513,6 +522,7 @@ class SSHEndpoint(Endpoint):
             "lock_root",
             "transfer_stall_timeout",
             "read_only",
+            "backup_source",
         ):
             if config.get(_ssh_key) is not None:
                 self.config[_ssh_key] = config[_ssh_key]
@@ -808,9 +818,9 @@ class SSHEndpoint(Endpoint):
 
         # Now run diagnostics to detect capabilities using the actual configured path
         try:
-            if self.config.get("read_only"):
-                # A source that is read: the volume is what must be there and
-                # on btrfs; its snapshot directory may not exist yet.
+            if self._no_write_test():
+                # A source: the volume is what must be there and on btrfs;
+                # its snapshot directory may not exist yet.
                 self._run_diagnostics(
                     path=self.config.get("source") or "/", write_test=False
                 )
@@ -1264,9 +1274,117 @@ class SSHEndpoint(Endpoint):
             lock_state,
             parent=parent,
             skip_remote_lock=bool(self.config.get("skip_remote_lock")),
-            where="destination",
+            where="source" if self.config.get("backup_source") else "destination",
             noun="snapshot",
+            # The source of a backup owes its pins beyond this process: the
+            # snapshot of a transfer that failed stays pinned for the run
+            # that sends it again.
+            durable=bool(self.config.get("backup_source")),
         )
+
+    def snapshot(self, readonly: bool = True, sync: bool = True) -> Any:
+        """Take a snapshot of the volume on its host and return it.
+
+        The base ``Endpoint.snapshot`` runs btrfs on this machine, where the
+        same path is another subvolume or nothing. The name is rendered here,
+        from this machine's clock and the configured format, and made free
+        under the exclusive lock of the host's lock store, the store the pins
+        of these snapshots are in: two runs from two machines cannot allocate
+        one name, and a store that cannot be written refuses before anything
+        is created. A run started on the host itself takes its own file lock
+        and not this one; the two are not coordinated.
+
+        The directory the snapshot goes into is not made here
+        (``core.remote_source.ensure_snapshot_dir`` does, before this).
+        ``btrfs subvolume snapshot`` onto a name that exists creates the
+        snapshot INSIDE it, so what a name is has to be known, never
+        assumed absent: a path that cannot be looked at is refused.
+        """
+        import posixpath
+
+        from ..core import remote_source
+        from ..sshutil.lock import RemoteLockBusy, RemoteLockUnavailable
+
+        if self.config.get("source") is None:
+            raise ValueError("source hasn't been set")
+        source = posixpath.normpath(str(self.config["source"]))
+        snapshot_dir = Path(posixpath.normpath(str(self.config["path"])))
+        host = self.hostname
+        snapshot = __util__.Snapshot(snapshot_dir, self.config["snap_prefix"], self)
+
+        def exists(path: Any) -> bool:
+            return remote_source.state_of(self, host, str(path)) != "MISSING"
+
+        manager = self._lock_manager()
+        deadline = time.monotonic() + SNAPSHOT_LOCK_WAIT
+        with contextlib.ExitStack() as stack:
+            while True:
+                try:
+                    stack.enter_context(
+                        manager.hold(SNAPSHOT_NAME_LOCK, f"snapshot:{source}")
+                    )
+                    break
+                except RemoteLockBusy as busy:
+                    if time.monotonic() >= deadline:
+                        info = busy.info or {}
+                        raise __util__.AbortError(
+                            f"Another run is taking a snapshot in {snapshot_dir} "
+                            f"on {host} and has been for {SNAPSHOT_LOCK_WAIT:g} "
+                            f"seconds ({info.get('hostname', 'an unknown host')}, "
+                            f"pid {info.get('pid', '?')}). No snapshot was created."
+                        ) from busy
+                    time.sleep(1)
+                except RemoteLockUnavailable as unavailable:
+                    raise __util__.AbortError(
+                        f"No snapshot of {source} on {host} was created: "
+                        f"{str(unavailable).rstrip('. ')}. The pins that keep a "
+                        f"snapshot until every target holds it are written to "
+                        f"that lock store, so a snapshot that could not be "
+                        f"pinned is not taken."
+                    ) from unavailable
+            snapshot = self._unused_snapshot_name(snapshot, snapshot_dir, exists)
+            command = ["btrfs", "subvolume", "snapshot"]
+            if readonly:
+                command.append("-r")
+            command += [source, str(snapshot.get_path())]
+            logger.info(
+                "Creating snapshot on %s from %s to %s",
+                host,
+                source,
+                snapshot.get_path(),
+            )
+            capture: Dict[str, Any] = {
+                "check": False,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+            }
+            # Once. A create whose answer was lost may have happened, and a
+            # second attempt would meet the name the first one took.
+            if self.config.get("ssh_sudo"):
+                done = self._exec_remote_command_with_retry(
+                    command, max_retries=0, **capture
+                )
+            else:
+                done = self._exec_remote_command(command, **capture)
+            if done.returncode != 0:
+                said = done.stderr or b""
+                if isinstance(said, bytes):
+                    said = said.decode("utf-8", errors="replace")
+                raise __util__.AbortError(
+                    f"The snapshot of {source} on {host} was not created: btrfs "
+                    f"exited {done.returncode}. {said.strip()}".strip()
+                )
+            self.add_snapshot(snapshot)
+            if sync:
+                # Best effort, as the connecting user: the snapshot exists
+                # whether or not the page cache has reached the disk yet, and
+                # a sync that takes longer than a command may is no failure
+                # of the snapshot.
+                try:
+                    self._exec_remote_command(["sync"], **capture)
+                except Exception as e:  # noqa: BLE001 - the snapshot is taken
+                    logger.warning("sync on %s after the snapshot: %s", host, e)
+        return snapshot
 
     def send(
         self, snapshot: Any, parent: Any = None, clones: Optional[List[Any]] = None
@@ -1457,8 +1575,19 @@ class SSHEndpoint(Endpoint):
         """Say why a listing may have failed, writing nothing to a location
         this endpoint only reads."""
         self._run_diagnostics(
-            path, force_refresh=True, write_test=not self.config.get("read_only")
+            path, force_refresh=True, write_test=not self._no_write_test()
         )
+
+    def _no_write_test(self) -> bool:
+        """Whether this location is one no test file is put into: a volume
+        on another host that is only read (``read_only``), or the source of
+        a backup (``backup_source``). A source's snapshot directory is
+        written by btrfs, which the endpoint elevates, and by the lock
+        store, which says for itself when it cannot write; a test file
+        there would sit among the snapshots, and in a directory that is
+        root's it could not be made at all though everything that matters
+        can."""
+        return bool(self.config.get("read_only") or self.config.get("backup_source"))
 
     def _run_diagnostics(
         self, path: str = "/", force_refresh: bool = False, write_test: bool = True
@@ -2906,6 +3035,8 @@ print(json.dumps(result))
             # destination, and announcing it here would report a snapshot the
             # listing does not return.
             self._report_newly_visible(scoped)
+            if self.config.get("backup_source"):
+                self._load_owed_pins_into(scoped)
             return scoped
         except RuntimeError:
             raise
@@ -3019,6 +3150,47 @@ print(json.dumps(result))
         logger.info(f"Found {len(snapshots)} remote snapshots at {path}")
         logger.debug(f"Remote snapshots: {[str(s) for s in snapshots]}")
         return snapshots
+
+    def _load_owed_pins_into(self, snapshots: List[Any]) -> None:
+        """Give each listed snapshot the pins this machine owes on it.
+
+        The run reads them from the listing: a pin on a snapshot its target
+        now holds is released, a parent pin always, and one on a snapshot
+        the target lacks marks a transfer that did not finish. A listing
+        without them left every pin a failed run owed in the store for
+        ever, since nothing that could release it knew it was there.
+
+        Only this machine's: another machine's pin on the same snapshot, to
+        a target of its own, is that machine's to release. What a prune may
+        delete is not decided from here; the delete guard reads the store
+        itself, every machine's pins and every holder.
+        """
+        from ..sshutil.lock import SNAPSHOT_LOCK_PREFIX
+
+        try:
+            manager = self._lock_manager()
+            owed = manager.owed_records()
+        except Exception as e:  # noqa: BLE001 - a listing is not aborted for it
+            logger.warning(
+                "The pins owed on %s could not be read (%s); none is released "
+                "by this run, and nothing is deleted that the lock store "
+                "cannot be read for.",
+                self,
+                e,
+            )
+            return
+        by_name: Dict[str, List[Any]] = {}
+        for snapshot in snapshots:
+            by_name.setdefault(snapshot.get_name(), []).append(snapshot)
+        for lock_name, records in owed.items():
+            name = lock_name.removeprefix(SNAPSHOT_LOCK_PREFIX)
+            for holder, _age in records:
+                if holder.lock_id is None or not manager.owes(holder):
+                    continue
+                parent = holder.lock_id.startswith("p:")
+                for snapshot in by_name.get(name, ()):
+                    target = snapshot.parent_locks if parent else snapshot.locks
+                    target.add(holder.lock_id.removeprefix("p:"))
 
     def _snapshot_names_here_and_elsewhere(
         self,

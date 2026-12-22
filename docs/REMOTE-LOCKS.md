@@ -81,6 +81,10 @@ winner.
         holders/
             restore_abc           one file per holder; its mtime is that
             transfer_9            holder's own heartbeat
+        owed/
+            raw____backup_far.<m> one file per target a source owes this
+                                  snapshot to, and per machine that owes
+                                  it; no heartbeat, never swept
 ```
 
 The `snap-` prefix is what separates a pin on a snapshot from a lock on the
@@ -269,6 +273,64 @@ heartbeat.
 The age now falls back to the lock directory's own mtime, which `mkdir` sets
 atomically, so a lock taken microseconds ago cannot read as abandoned. The
 inverse still holds: a genuinely old lock is still broken.
+
+### Pins a source owes
+
+A holder's record lives as long as its holder beats, which is right for a
+restore and for a receive: when the process is gone, so is the reason. It is
+wrong for the source of a backup. The pin on a snapshot whose transfer failed
+exists for the next run, and the run that took it has ended by then.
+
+On this machine that pin is a line in the lock file, which no process has to
+keep alive. A volume on another host (`path = "ssh://..."`) has no lock file;
+its pins are in the lock directory inside its snapshot directory, and the pin
+a backup owes is a record of its own there, under `owed/` beside `holders/`:
+
+* one file per snapshot and target, and a parent pin apart from the
+  snapshot's own, so one target catching up releases nothing another target
+  is still owed;
+* one file per machine that owes it. Two machines may each back the volume
+  up to a target of their own under the same path, and the one whose
+  transfer completes removes its own record only;
+* counted by every reader at any age, with no heartbeat to stop;
+* never swept. It is removed by a run of the machine that owes it, once that
+  run finds the snapshot at the target (a parent pin: at the start of that
+  machine's next run), and by `doctor --fix` on that machine where the pin
+  names a target the volume no longer has. `restore --status` lists it among
+  the locks of backups; `restore --unlock` clears the pins of restores and
+  leaves it.
+
+The machine is known by its hostname when the pin is written. A machine that
+is renamed afterwards no longer recognises the pins it owed under its old
+name: its runs do not release them and its `doctor` reports them as another
+machine's. They are then removed by hand on the volume's host, by deleting
+that machine's file under
+`<snapshot directory>/.btrfs-backup-ng.locks/snap-<snapshot>-*.lock/owed/`
+(each file says in its `hostname` field who owes it); the file is the whole
+pin.
+
+`skip_remote_lock` on such a volume does not waive this pin. It is the one
+thing that keeps a snapshot on the source until the target holds it, and a
+snapshot is not sent without one.
+
+Only the source of a backup writes one. An `ssh://` target's pins stay with
+their holders, as before.
+
+The lock store is written before the snapshot is taken: the snapshot's name is
+made free, and the snapshot created, under an exclusive lock named `snapshot`
+in the same store. A store that cannot be written therefore refuses the run
+before anything is created, with the commands under [Taking a lock](#taking-a-lock);
+a source is not backed up without pins. Where the snapshot directory is root's
+and the lock directory in it has to be made by an administrator, any directory
+that account owns will do, a subvolume included.
+
+Two things this does not cover. A backup of the same volume started on that
+host itself takes its snapshots under a file lock in the snapshot directory,
+not under this one, and the two do not exclude each other: use one or the
+other for a snapshot directory. And a version before this one reads `holders/`
+alone: it does not see an owed pin and prunes the snapshot it keeps. Every
+installation that prunes that snapshot directory, one on that host included,
+has to be this version or a later one.
 
 ### Older versions on the same target
 
@@ -605,6 +667,10 @@ beside each pin.
 | `ssh://` | yes | lock directory on the remote target |
 | `raw+ssh://` | yes | lock directory on the remote target |
 | local `raw://` | yes | lock directory beside the streams |
+
+A volume on another host keeps its pins in the lock directory inside its
+snapshot directory on that host, the pins it owes as records of their own
+(see "Pins a source owes").
 
 `persists_locks` states this per endpoint, and a test asserts the flag cannot
 drift from what `set_lock` actually does. Receive locks persist on every

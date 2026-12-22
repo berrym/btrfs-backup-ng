@@ -18,6 +18,8 @@ from .common import (
     btrfs_debug_enabled,
     dry_run_snapshot_dir_problems,
     local_volume_path,
+    refuse_remote_to_remote,
+    open_remote_source,
     resolve_snapshot_dir,
     assert_target_mounted,
     get_log_level,
@@ -100,6 +102,8 @@ def execute_transfer(args: argparse.Namespace) -> int:
                 print("  Would transfer to:")
                 for target in volume.targets:
                     print(f"    -> {target.path}")
+                for problem in remote_source.unserved_targets(volume):
+                    print(f"    WOULD BE REFUSED -- {problem}")
             else:
                 print("  (no targets configured)")
         return 0
@@ -120,7 +124,7 @@ def execute_transfer(args: argparse.Namespace) -> int:
     for volume in volumes:
         logger.info("Volume: %s", volume.path)
 
-        if not volume.targets and not remote_source.is_remote(volume):
+        if not volume.targets:
             logger.warning("  No targets configured, skipping")
             continue
 
@@ -136,40 +140,51 @@ def execute_transfer(args: argparse.Namespace) -> int:
             }
 
             # Prepare source endpoint
-            source_path = local_volume_path(volume, "`transfer`")
-
-            # ONE resolution for every command (resolve_snapshot_dir), so
-            # this command reads exactly the directory run/snapshot write. A
-            # missing absolute base is refused there with the mount diagnosis
-            # instead of the generic warning below.
-            # ONE resolution for every command (resolve_snapshot_dir), so
-            # this command reads exactly the directory run/snapshot write. A
-            # missing absolute base is refused there with the mount diagnosis
-            # instead of the generic warning below.
-            # A refusal is this volume's failure, reported below: nothing of it
-            # was transferred.
-            full_snapshot_dir = resolve_snapshot_dir(
-                volume.snapshot_dir,
-                source_path,
-                subvolume=volume.snapshot_dir_subvolume,
-            )
-
-            if not full_snapshot_dir.exists():
-                logger.warning(
-                    "  Snapshot directory does not exist: %s", full_snapshot_dir
+            if remote_source.is_remote(volume):
+                source_endpoint, present = open_remote_source(
+                    volume, endpoint_kwargs, write=True
                 )
-                continue
+                if not present:
+                    logger.warning(
+                        "  Snapshot directory does not exist: %s",
+                        volume.remote_snapshot_dir(),
+                    )
+                    continue
+            else:
+                source_path = local_volume_path(volume, "`transfer`")
 
-            source_kwargs = dict(endpoint_kwargs)
-            source_kwargs["path"] = full_snapshot_dir
-            source_kwargs["snapshot_folder"] = str(full_snapshot_dir)
+                # ONE resolution for every command (resolve_snapshot_dir), so
+                # this command reads exactly the directory run/snapshot write. A
+                # missing absolute base is refused there with the mount diagnosis
+                # instead of the generic warning below.
+                # ONE resolution for every command (resolve_snapshot_dir), so
+                # this command reads exactly the directory run/snapshot write. A
+                # missing absolute base is refused there with the mount diagnosis
+                # instead of the generic warning below.
+                # A refusal is this volume's failure, reported below: nothing of it
+                # was transferred.
+                full_snapshot_dir = resolve_snapshot_dir(
+                    volume.snapshot_dir,
+                    source_path,
+                    subvolume=volume.snapshot_dir_subvolume,
+                )
 
-            source_endpoint = endpoint.choose_endpoint(
-                str(source_path),
-                source_kwargs,
-                source=True,
-            )
-            source_endpoint.prepare()
+                if not full_snapshot_dir.exists():
+                    logger.warning(
+                        "  Snapshot directory does not exist: %s", full_snapshot_dir
+                    )
+                    continue
+
+                source_kwargs = dict(endpoint_kwargs)
+                source_kwargs["path"] = full_snapshot_dir
+                source_kwargs["snapshot_folder"] = str(full_snapshot_dir)
+
+                source_endpoint = endpoint.choose_endpoint(
+                    str(source_path),
+                    source_kwargs,
+                    source=True,
+                )
+                source_endpoint.prepare()
 
             # Check for existing snapshots
             snapshots = source_endpoint.list_snapshots()
@@ -184,6 +199,7 @@ def execute_transfer(args: argparse.Namespace) -> int:
                 try:
                     # Check mount requirement for local targets
                     assert_target_mounted(target.path, target.require_mount)
+                    refuse_remote_to_remote(volume, target)
 
                     dest_kwargs = dict(endpoint_kwargs)
                     thread_ssh_target_config(dest_kwargs, target)

@@ -316,6 +316,98 @@ class Endpoint:
         logger.info("Preparing endpoint %r ...", self)
         return self._prepare()
 
+    def _unused_snapshot_name(
+        self,
+        snapshot: Any,
+        snapshot_dir: Any,
+        exists: Callable[[Any], bool],
+    ) -> Any:
+        """``snapshot`` under a name nothing has in ``snapshot_dir``: itself,
+        or with the lowest free collision counter. The caller holds the lock
+        that makes the choice and the create one step; ``exists`` asks where
+        the snapshots are, which for a volume on another host is that host.
+        """
+        snap_prefix = self.config["snap_prefix"]
+        snapshot_path = snapshot.get_path()
+        if exists(snapshot_path):
+            # A snapshot with this exact name already exists. Allocate the
+            # lowest free ``_N`` -- btrbk's collision counter -- INSIDE
+            # this lock, the same critical section that performs the
+            # create, so two concurrent runs cannot pick the same N. This
+            # is what makes a coarse timestamp_format usable (its second
+            # snapshot of the period used to be refused outright) and what
+            # absorbs the DST fall-back, where two instants an hour apart
+            # render the same default-format name once a year. Safe only
+            # because names are remembered facts and suffixed names are
+            # visible on every destination type; the suffixed snapshot is
+            # dated by its base timestamp on every later listing.
+            base_name = snapshot.get_name()
+            for ordinal in range(1, _MAX_COLLISION_ORDINAL + 1):
+                candidate = f"{base_name}_{ordinal}"
+                if not exists(snapshot_dir / candidate):
+                    snapshot = __util__.Snapshot(
+                        snapshot_dir,
+                        snap_prefix,
+                        self,
+                        time_obj=snapshot.time_obj,
+                        name=candidate,
+                    )
+                    # Every listing re-derives this flag; set it on the
+                    # object in hand too, so prune surfaces mark it in
+                    # this very run.
+                    snapshot.newly_visible = True
+                    snapshot_path = snapshot.get_path()
+                    logger.info(
+                        "A snapshot named %s already exists (the "
+                        "configured timestamp_format renders this moment "
+                        "to the same name); creating %s instead -- _N is "
+                        "the btrbk-compatible collision counter.",
+                        base_name,
+                        candidate,
+                    )
+                    break
+            else:
+                # Every suffix up to the bound is taken: fall back to the
+                # diagnosis. Under a seconds-resolving format the cause is
+                # two requests in the same second (or the repeated hour of
+                # a DST fall-back), and waiting is real advice; under a
+                # coarser format the format itself cannot name another
+                # snapshot this period, and "wait a second" cannot work.
+                fmt = self.config.get("timestamp_format") or __util__.DATE_FORMAT
+                period = __util__.indistinguishable_period(fmt)
+                where = (
+                    f"A snapshot named '{base_name}' already exists at "
+                    f"{snapshot_path}, and every collision suffix up to "
+                    f"_{_MAX_COLLISION_ORDINAL} is taken."
+                )
+                if period is None:
+                    raise __util__.AbortError(
+                        f"{where} Two snapshots were likely requested "
+                        "within the same second (identical timestamp); "
+                        "during a daylight-saving fall-back, requests an "
+                        "hour apart can also collide. Wait a second and "
+                        "retry; if the existing snapshot is incomplete, "
+                        "remove it first."
+                    )
+                if period == "more than a day":
+                    raise __util__.AbortError(
+                        f"{where} The configured timestamp_format {fmt!r} "
+                        "renders the same name for snapshots taken even "
+                        "days apart, so every new snapshot collides with "
+                        "this one. Configure a timestamp_format with "
+                        "finer resolution, or remove the existing "
+                        "snapshot first if it is not needed."
+                    )
+                raise __util__.AbortError(
+                    f"{where} The configured timestamp_format {fmt!r} "
+                    f"gives every snapshot taken in the same {period} "
+                    "the same name, so waiting a second cannot help. "
+                    f"Retry in the next {period}, configure a "
+                    "timestamp_format with finer resolution, or remove "
+                    "the existing snapshot first if it is not needed."
+                )
+        return snapshot
+
     @require_source
     def snapshot(self, readonly: bool = True, sync: bool = True) -> Any:
         """Take a snapshot and return the created object."""
@@ -372,83 +464,10 @@ class Endpoint:
         logger.debug("Acquiring snapshot lock: %s", lock_path)
         with FileLock(lock_path):
             logger.debug("Snapshot lock acquired: %s", lock_path)
-            if Path(snapshot_path).exists():
-                # A snapshot with this exact name already exists. Allocate the
-                # lowest free ``_N`` -- btrbk's collision counter -- INSIDE
-                # this lock, the same critical section that performs the
-                # create, so two concurrent runs cannot pick the same N. This
-                # is what makes a coarse timestamp_format usable (its second
-                # snapshot of the period used to be refused outright) and what
-                # absorbs the DST fall-back, where two instants an hour apart
-                # render the same default-format name once a year. Safe only
-                # because names are remembered facts and suffixed names are
-                # visible on every destination type; the suffixed snapshot is
-                # dated by its base timestamp on every later listing.
-                base_name = snapshot.get_name()
-                for ordinal in range(1, _MAX_COLLISION_ORDINAL + 1):
-                    candidate = f"{base_name}_{ordinal}"
-                    if not (snapshot_dir / candidate).exists():
-                        snapshot = __util__.Snapshot(
-                            snapshot_dir,
-                            snap_prefix,
-                            self,
-                            time_obj=snapshot.time_obj,
-                            name=candidate,
-                        )
-                        # Every listing re-derives this flag; set it on the
-                        # object in hand too, so prune surfaces mark it in
-                        # this very run.
-                        snapshot.newly_visible = True
-                        snapshot_path = snapshot.get_path()
-                        logger.info(
-                            "A snapshot named %s already exists (the "
-                            "configured timestamp_format renders this moment "
-                            "to the same name); creating %s instead -- _N is "
-                            "the btrbk-compatible collision counter.",
-                            base_name,
-                            candidate,
-                        )
-                        break
-                else:
-                    # Every suffix up to the bound is taken: fall back to the
-                    # diagnosis. Under a seconds-resolving format the cause is
-                    # two requests in the same second (or the repeated hour of
-                    # a DST fall-back), and waiting is real advice; under a
-                    # coarser format the format itself cannot name another
-                    # snapshot this period, and "wait a second" cannot work.
-                    fmt = self.config.get("timestamp_format") or __util__.DATE_FORMAT
-                    period = __util__.indistinguishable_period(fmt)
-                    where = (
-                        f"A snapshot named '{base_name}' already exists at "
-                        f"{snapshot_path}, and every collision suffix up to "
-                        f"_{_MAX_COLLISION_ORDINAL} is taken."
-                    )
-                    if period is None:
-                        raise __util__.AbortError(
-                            f"{where} Two snapshots were likely requested "
-                            "within the same second (identical timestamp); "
-                            "during a daylight-saving fall-back, requests an "
-                            "hour apart can also collide. Wait a second and "
-                            "retry; if the existing snapshot is incomplete, "
-                            "remove it first."
-                        )
-                    if period == "more than a day":
-                        raise __util__.AbortError(
-                            f"{where} The configured timestamp_format {fmt!r} "
-                            "renders the same name for snapshots taken even "
-                            "days apart, so every new snapshot collides with "
-                            "this one. Configure a timestamp_format with "
-                            "finer resolution, or remove the existing "
-                            "snapshot first if it is not needed."
-                        )
-                    raise __util__.AbortError(
-                        f"{where} The configured timestamp_format {fmt!r} "
-                        f"gives every snapshot taken in the same {period} "
-                        "the same name, so waiting a second cannot help. "
-                        f"Retry in the next {period}, configure a "
-                        "timestamp_format with finer resolution, or remove "
-                        "the existing snapshot first if it is not needed."
-                    )
+            snapshot = self._unused_snapshot_name(
+                snapshot, snapshot_dir, lambda path: Path(path).exists()
+            )
+            snapshot_path = snapshot.get_path()
             self._remount(self.config["source"], read_write=True)
             commands = [
                 self._build_snapshot_cmd(

@@ -664,21 +664,9 @@ class Doctor:
             # config and snapshot_dir were not asked about at all.
             if remote_source.is_remote(volume):
                 # A path on another host. Asked of this machine it would be
-                # reported missing, or found as another subvolume.
-                findings.append(
-                    DiagnosticFinding(
-                        category=DiagnosticCategory.CONFIG,
-                        severity=DiagnosticSeverity.WARN,
-                        check_name="volume_paths",
-                        message=(
-                            f"Volume {volume.path} is on another host and is "
-                            "not examined from here. `list` and `status` read "
-                            "it; `run`, `snapshot`, `transfer` and `prune` "
-                            "refuse it and back up nothing of it."
-                        ),
-                        details={"path": volume.path},
-                    )
-                )
+                # reported missing, or found as another subvolume; it is
+                # asked of its host.
+                findings.extend(self._remote_volume_findings(volume))
                 continue
             snapper_source = volume.snapper
             problems = backup_volume_problems(
@@ -1279,6 +1267,186 @@ class Doctor:
     # Transfer/Operation Checks
     # =========================================================================
 
+    def _remote_source(self, volume: Any) -> tuple[Any, bool]:
+        """The endpoint on a remote volume's snapshots, opened once for every
+        check that asks its host, and whether its snapshot directory is
+        there. Read only: nothing is written on the host. A refusal is
+        remembered with it, so each check reports the same one.
+        """
+        from ..cli.common import open_remote_source
+
+        opened: dict[str, Any] = self.__dict__.setdefault("_remote_sources", {})
+        if volume.path not in opened:
+            try:
+                opened[volume.path] = open_remote_source(
+                    volume, {"snap_prefix": volume.snapshot_prefix}
+                )
+            except Exception as e:  # noqa: BLE001 - reported as a finding
+                opened[volume.path] = e
+        found = opened[volume.path]
+        if isinstance(found, Exception):
+            raise found
+        return found
+
+    def _remote_volume_findings(self, volume: Any) -> list[DiagnosticFinding]:
+        """Whether a volume on another host could be backed up: what `run`
+        would refuse it for, asked of its host without changing anything
+        there, and the targets it has that are not served."""
+
+        def finding(severity: DiagnosticSeverity, message: str) -> DiagnosticFinding:
+            return DiagnosticFinding(
+                category=DiagnosticCategory.CONFIG,
+                severity=severity,
+                check_name="volume_paths",
+                message=message,
+                details={"path": volume.path},
+            )
+
+        problems = list(remote_source.unserved_targets(volume))
+        try:
+            endpoint, _present = self._remote_source(volume)
+            problems += remote_source.readiness(endpoint, volume)
+        except Exception as e:  # noqa: BLE001 - reported as a finding
+            problems.append(f"Volume {volume.path} could not be examined: {e}")
+        if not problems:
+            return [finding(DiagnosticSeverity.OK, f"Volume path valid: {volume.path}")]
+        return [finding(DiagnosticSeverity.ERROR, problem) for problem in problems]
+
+    def _remote_source_lock_findings(self, volume: Any) -> list[DiagnosticFinding]:
+        """The lock store beside a remote volume's snapshots: the pins its
+        backups owe, and the records of what is running.
+
+        An owed pin keeps a snapshot until the target it names holds it, and
+        the run that sends it there is what releases it. One that names a
+        target the volume no longer has is owed to nothing: no run will
+        complete it, and the snapshot it holds is never pruned. That one is
+        offered for removal, by the record it was found in.
+        """
+        from ..sshutil.lock import SNAPSHOT_LOCK_PREFIX
+
+        def finding(
+            severity: DiagnosticSeverity, message: str, details: dict[str, Any]
+        ) -> DiagnosticFinding:
+            return DiagnosticFinding(
+                category=DiagnosticCategory.TRANSFERS,
+                severity=severity,
+                check_name="stale_locks",
+                message=message,
+                details={"path": volume.path, **details},
+            )
+
+        try:
+            endpoint, present = self._remote_source(volume)
+            if not present:
+                return []
+            manager = endpoint._lock_manager()
+            owed = manager.owed_records()
+        except Exception as e:  # noqa: BLE001 - reported as a finding
+            return [
+                finding(
+                    DiagnosticSeverity.WARN,
+                    f"Could not examine the locks of {volume.path}: {e}",
+                    {"error": str(e)},
+                )
+            ]
+        location = f"{remote_source.host_of(volume)}:{volume.remote_snapshot_dir()}"
+        configured = self._target_ids(volume)
+        findings: list[DiagnosticFinding] = []
+        for lock_name, items in sorted(owed.items()):
+            name = lock_name.removeprefix(SNAPSHOT_LOCK_PREFIX)
+            for holder, age in items:
+                by = holder.info.get("hostname") or "an unknown machine"
+                details: dict[str, Any] = {
+                    "location": location,
+                    "snapshot": name,
+                    "lock_id": holder.lock_id,
+                    "hostname": holder.info.get("hostname"),
+                    "age": age,
+                }
+                if holder.lock_id is None:
+                    # By where it lies it is owed; to what, nothing says.
+                    findings.append(
+                        finding(
+                            DiagnosticSeverity.WARN,
+                            f"A pin is owed on {name} at {location} by a record "
+                            "that cannot be read; the snapshot is kept, and "
+                            "the record is left as it is",
+                            details,
+                        )
+                    )
+                    continue
+                parent = holder.lock_id.startswith("p:")
+                target = holder.lock_id.removeprefix("p:")
+                kind = "Parent pin" if parent else "Pin"
+                details["target"] = target
+                if not manager.owes(holder):
+                    findings.append(
+                        finding(
+                            DiagnosticSeverity.INFO,
+                            f"{kind} owed on {name} at {location} to "
+                            f"{target!r} by a run on {by}; that machine's "
+                            "runs release it",
+                            details,
+                        )
+                    )
+                elif configured is not None and target not in configured:
+                    item = finding(
+                        DiagnosticSeverity.WARN,
+                        f"{kind} owed on {name} at {location} to {target!r}, "
+                        f"which is not a target of {volume.path}; no run will "
+                        "complete it, and the snapshot is kept until it is "
+                        "removed",
+                        details,
+                    )
+                    item.fixable = True
+                    item.fix_description = "Remove the owed pin"
+                    item.fix_action = _sweep_action(manager, holder)
+                    findings.append(item)
+                elif parent:
+                    findings.append(
+                        finding(
+                            DiagnosticSeverity.INFO,
+                            f"Parent pin owed on {name} at {location} to "
+                            f"{target!r}; the next run releases it",
+                            details,
+                        )
+                    )
+                else:
+                    findings.append(
+                        finding(
+                            DiagnosticSeverity.INFO,
+                            f"Pin owed on {name} at {location} to {target!r}; "
+                            "kept until a run finds the snapshot at that "
+                            "target",
+                            details,
+                        )
+                    )
+        return findings + self._lock_store_findings(location, manager)
+
+    @staticmethod
+    def _target_ids(volume: Any) -> set[str] | None:
+        """The id each of the volume's targets pins under: what a run writes
+        into the pin, which is the endpoint's own and not the configured
+        string (a trailing slash, a port, a path with ``..`` in it differ).
+        ``None`` when any could not be worked out: a pin is then compared
+        with nothing, and none is called owed to a target that is gone.
+        """
+        from ..cli.common import thread_ssh_target_config
+        from ..endpoint import choose_endpoint
+
+        ids: set[str] = set()
+        for target in getattr(volume, "targets", None) or ():
+            try:
+                kwargs: dict[str, Any] = {"snap_prefix": volume.snapshot_prefix}
+                thread_ssh_target_config(kwargs, target)
+                ids.add(
+                    str(choose_endpoint(target.path, kwargs, source=False).get_id())
+                )
+            except Exception as e:  # noqa: BLE001 - nothing is removed for it
+                logger.debug("No id for target %s: %s", target.path, e)
+                return None
+        return ids
+
     def _source_lock_findings(
         self, volume: Any
     ) -> tuple[list[DiagnosticFinding], bool]:
@@ -1365,18 +1533,7 @@ class Doctor:
             if remote_source.is_remote(volume):
                 # Its locks are on its host, in the store beside its
                 # snapshots. Its targets' stores are examined below as any.
-                findings.append(
-                    DiagnosticFinding(
-                        category=DiagnosticCategory.TRANSFERS,
-                        severity=DiagnosticSeverity.INFO,
-                        check_name="stale_locks",
-                        message=(
-                            f"The locks of {volume.path} are on its host and "
-                            "are not examined from here."
-                        ),
-                        details={"path": volume.path},
-                    )
-                )
+                findings.extend(self._remote_source_lock_findings(volume))
             else:
                 found, examined = self._source_lock_findings(volume)
                 findings.extend(found)
