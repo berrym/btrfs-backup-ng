@@ -469,6 +469,27 @@ destination writable by the account running this, allow that account to elevate
 for it, or pass --skip-remote-lock to proceed unprotected on purpose.
 ```
 
+A destination that is root-owned on a host whose sudo rule allows `btrfs` alone
+is the case to know. The lock store elevates with `sudo -n sh`, which that rule
+refuses, so the store can be neither written plainly nor elevated for. The
+refusal says so, with what sudo answered; it is not waited out and not reported
+as contention. The way out that keeps the rule as it is:
+make the lock directory once, as root on that host, and give it to the account
+that connects:
+
+```bash
+mkdir /mnt/backups/.btrfs-backup-ng.locks    # unless it exists
+chown -R backup /mnt/backups/.btrfs-backup-ng.locks
+chmod 700 /mnt/backups/.btrfs-backup-ng.locks
+```
+
+Every lock and pin is then an ordinary file operation by that account, and
+nothing is elevated for it, for as long as nothing running as root writes into
+that directory: what root makes there is root's, and the refusal comes back for
+it. The same refusal is given by a `raw+ssh://` target under `ssh_sudo` whose
+sudo rule names file tools and not `sh`. Adding `sh` to the sudo rule works too, and is
+full root on that host, which is why the README's rule leaves it out.
+
 ### `--skip-remote-lock`
 
 One real setup is not served by that default: a destination the operator can
