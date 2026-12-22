@@ -1738,22 +1738,39 @@ class RemoteLockManager:
         logger.debug("Swept %d abandoned holder record(s) on the target", swept)
         return swept
 
-    def release_holder(self, holder: Holder) -> None:
-        """Drop a holder by the record it was found in.
+    def release_holder(self, holder: Holder) -> bool:
+        """Drop a holder by the record it was found in, and say whether the
+        record is gone. One that stays is a warning with the reason
+        (``remove_record``)."""
+        why = self.remove_record(holder)
+        if why is None:
+            return True
+        logger.warning("%s%s.", why[0].upper(), why[1:])
+        return False
+
+    def remove_record(self, holder: Holder) -> Optional[str]:
+        """Remove a holder's record. ``None`` when it is gone, otherwise why
+        it is not, as a clause.
 
         ``--unlock`` must be able to clear a holder whose payload is unreadable,
         which is precisely the one it cannot name. Addressing the record instead
         of recomputing a path from a lock id makes that possible. A holder
         found in a directory that could not be listed has no record to
         address, and is left alone.
+
+        The script's answer was not read: where the record is root's and sudo
+        refused the elevated removal, nothing was said and the caller reported
+        the pin as released, while the next prune went on refusing the
+        snapshot.
         """
+        shown = str(holder.info.get("name") or "") or decode_name_for_display(
+            holder.dir_name
+        )
         if not holder.file_name:
-            logger.warning(
-                "The holders of %r on the target could not be listed, so none of "
-                "them can be cleared from here.",
-                decode_name_for_display(holder.dir_name),
+            return (
+                f"the holders of {shown!r} on the target could not be listed, "
+                f"so none of them can be cleared from here"
             )
-            return
         base = f"{self._root}/{holder.dir_name}.lock"
         record = shlex.quote(f"{base}/{HOLDERS_DIR_NAME}/{holder.file_name}")
         holders = shlex.quote(f"{base}/{HOLDERS_DIR_NAME}")
@@ -1769,11 +1786,35 @@ class RemoteLockManager:
             f"rmdir {holders} 2>/dev/null; rmdir {lock} 2>/dev/null; echo RELEASED; "
             f"else echo UNWRITABLE; fi; exit 0"
         )
-        rc, out, _err = self._run(script)
-        if _verdict(out) == "UNWRITABLE" and self._run_elevated is not None:
-            rc, out, _err = self._run_elevated(script)
-        if rc == 0 and own_key is not None:
-            _unregister_for_cleanup(self, own_key)
+        rc, out, err = self._run(script)
+        asked = _verdict(out) == "UNWRITABLE" and self._run_elevated is not None
+        if asked:
+            assert self._run_elevated is not None
+            rc, out, err = self._run_elevated(script)
+        if rc == 0 and _verdict(out) == "RELEASED":
+            if own_key is not None:
+                _unregister_for_cleanup(self, own_key)
+            return None
+        if elevation_refused(rc, out, err, asked):
+            why = elevation_refused_message(self._root, rc, err)
+        elif _verdict(out) == "UNWRITABLE":
+            why = (
+                "it could not be removed there, elevated either"
+                if asked
+                else "the account running this may not remove it, and nothing "
+                "here can elevate for it"
+            )
+        else:
+            why = (err.strip() or out.strip() or f"exit {rc}").rstrip(". ")
+        by = (
+            "a holder whose record cannot be read"
+            if holder.lock_id is None
+            else f"{holder.lock_id!r}"
+        )
+        return (
+            f"the record of the pin on {shown!r} by {by} could not be removed "
+            f"from the lock store: {why}"
+        )
 
     # ------------------------------------------------------------- heartbeat
 
@@ -1982,12 +2023,16 @@ def release_persisted_locks(
 
     Yields, per snapshot in ``pins``, its name, the ids actually released in
     the same shape, and whether the snapshot still has a holder afterwards.
+    A record that could not be removed is still a pin: every other one is
+    released and reported first, then ``RemoteLockUnavailable`` is raised with
+    the reason for each that stayed.
     A holder found in a directory that could not be listed cannot be
     addressed and counts as still held. Locks that are not snapshot pins --
     the whole-target lock a prune holds -- are never touched. Abandoned
     holder records are swept at the end, as before.
     """
     live = manager.live_locks()
+    kept: list[str] = []
     for snapshot, wanted in pins.items():
         ids = {str(x) for x in wanted.get("locks", [])}
         ids |= {f"p:{x}" for x in wanted.get("parent_locks", [])}
@@ -1999,9 +2044,16 @@ def release_persisted_locks(
             if not selected:
                 still_held = True
                 continue
-            manager.release_holder(holder)
             if not holder.file_name:
-                # ``release_holder`` said why nothing could be removed.
+                # ``release_holder`` says why nothing can be removed.
+                manager.release_holder(holder)
+                still_held = True
+                continue
+            why = manager.remove_record(holder)
+            if why is not None:
+                # In this store the record is the pin. Every other record is
+                # still tried: one directory root made does not keep the rest.
+                kept.append(why)
                 still_held = True
                 continue
             key = "parent_locks" if str(lock_id or "").startswith("p:") else "locks"
@@ -2009,6 +2061,10 @@ def release_persisted_locks(
                 lock_id.removeprefix("p:") if lock_id else "unknown"
             )
         yield snapshot, released, still_held
+    if kept:
+        raise RemoteLockUnavailable(
+            f"{len(kept)} pin(s) are still held: " + "; ".join(kept)
+        )
     manager.sweep_dead_holders()
 
 

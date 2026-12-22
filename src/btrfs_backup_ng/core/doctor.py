@@ -48,8 +48,7 @@ def _sweep_action(manager: Any, holder: Any) -> Callable[[], bool]:
     """A fix that removes one holder record by the record it was found in."""
 
     def fix() -> bool:
-        manager.release_holder(holder)
-        return True
+        return bool(manager.release_holder(holder))
 
     return fix
 
@@ -1472,9 +1471,11 @@ class Doctor:
         def remove_entry(name: str) -> Callable[[], bool]:
             def fix() -> bool:
                 endpoint._update_lock_entry(name, lambda entry: {})
-                for holder, _age in records.get(f"{SNAPSHOT_LOCK_PREFIX}{name}", []):
-                    manager.release_holder(holder)
-                return True
+                gone = [
+                    bool(manager.release_holder(holder))
+                    for holder, _age in records.get(f"{SNAPSHOT_LOCK_PREFIX}{name}", [])
+                ]
+                return all(gone)
 
             return fix
 
@@ -1489,7 +1490,7 @@ class Doctor:
                     name, f"p:{lock_id}" if key == "parent_locks" else lock_id
                 )
                 if found is not None:
-                    manager.release_holder(found[0])
+                    return bool(manager.release_holder(found[0]))
                 return True
 
             return fix
