@@ -160,6 +160,7 @@ REGISTRY: dict[str, tuple[str, ...]] = {
     "endpoint/raw.py::_check_remote_listing": (MESSAGE,),
     "endpoint/raw.py::SSHRawEndpoint._prepare": (MESSAGE, MESSAGE),
     "endpoint/ssh.py::SSHEndpoint._require_remote_destination": (MESSAGE,),
+    "sshutil/lock.py::elevation_refused_message": (MESSAGE,),
 }
 
 #: Where an OUTPUT site may live: the command line, and the two engines

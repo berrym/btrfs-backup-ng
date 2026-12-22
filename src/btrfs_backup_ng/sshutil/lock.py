@@ -550,6 +550,44 @@ def csh_safe_text(value: str) -> str:
     return value.replace("!", "\\u0021")
 
 
+def elevation_refused(rc: int, out: str, err: str, asked: bool) -> bool:
+    """Whether a lock script was refused by sudo instead of started.
+
+    Every script prints a verdict on every path, so no verdict means it never
+    ran to one. ``asked`` says the manager itself sent it through
+    ``sudo -n sh -c``: sudo then exits 1 when it refuses, and the shell 127
+    where there is no sudo to ask, while a connection that broke is ssh's 255
+    and may answer on the next attempt. The status, not the wording, since
+    sudo's messages are translated. Where the manager did not ask, the runner
+    may still elevate by its own rule (raw+ssh under ``ssh_sudo``), and only
+    sudo's own prefix on a line of stderr, which is not translated, says it
+    was sudo that answered and not the shell."""
+    if _verdict(out) != "" or rc not in (1, 127):
+        return False
+    return asked or any(line.lstrip().startswith("sudo:") for line in err.splitlines())
+
+
+def elevation_refused_message(root: str, rc: int, err: str) -> str:
+    """What the operator is told when ``elevation_refused``. A sudo rule for
+    btrfs alone, which is what this project's own recipe grants, does not
+    allow a shell, and no amount of waiting changes that; reported as
+    contention it sent operators after a process that does not exist."""
+    lines = [line.strip() for line in err.splitlines() if line.strip()]
+    detail = lines[-1] if lines else f"exit {rc}"
+    quoted = shlex.quote(root)
+    return (
+        f"the lock directory {root!r}, or a directory in it, cannot be created "
+        f"or written by the account running the backup, and the lock store "
+        f"was not allowed to do it elevated ({detail}). It elevates with "
+        f"`sudo -n sh`, which a sudo rule for btrfs alone does not allow. "
+        f"Where the location itself is there, give the lock directory to that "
+        f"account once, as root: mkdir {quoted} (unless it exists); "
+        f"chown -R ACCOUNT {quoted}; chmod 700 {quoted}. Allowing that account "
+        f"`sudo -n sh` works too, and is full root there. This is not another "
+        f"process holding a lock"
+    )
+
+
 def _verdict(out: str) -> str:
     """The first line a lock script printed: its verdict. What follows it is
     detail (a holder's record), which must never be mistaken for one."""
@@ -1044,12 +1082,18 @@ class RemoteLockManager:
             rc, out, err = self._record_shared(name, lock_id, operation)
             if _verdict(out).startswith("UNSAFE"):
                 raise RemoteLockUnavailable(unsafe_store_message(_verdict(out)))
-            if "NOLOCKDIR" in out and self._run_elevated is not None:
+            asked = "NOLOCKDIR" in out and self._run_elevated is not None
+            if asked:
+                assert self._run_elevated is not None
                 rc, out, err = self._run_elevated(
                     self._shared_record_script(name, lock_id, operation)
                 )
                 if _verdict(out).startswith("UNSAFE"):
                     raise RemoteLockUnavailable(unsafe_store_message(_verdict(out)))
+            # Sudo refusing the script is the store being unwritable, by the
+            # plain attempt's own answer or, where the plain attempt is itself
+            # elevated (raw+ssh under ssh_sudo), with no answer at all.
+            refused = elevation_refused(rc, out, err, asked)
             if _verdict(out) == "ACQUIRED":
                 _register_for_cleanup(self, self._held_key(name, lock_id))
                 return "acquired"
@@ -1059,7 +1103,12 @@ class RemoteLockManager:
             # root-owned lock directory says NOLOCKDIR to the plain attempt
             # every round, legitimately), and a round that is not NOLOCKDIR
             # starts the count again.
-            unwritable = unwritable + 1 if "NOLOCKDIR" in out else 0
+            unwritable = unwritable + 1 if refused or "NOLOCKDIR" in out else 0
+            if refused and unwritable >= 2:
+                raise RemoteLockUnavailable(
+                    f"could not record a shared lock on {name!r}: "
+                    + elevation_refused_message(self._root, rc, err)
+                )
             if "NOLOCKDIR" in out:
                 if unwritable >= 2:
                     raise RemoteLockUnavailable(
@@ -1172,12 +1221,16 @@ class RemoteLockManager:
             }
         )
         rc, out, err = self._record_exclusive(name, payload, token)
-        if _verdict(out) == "NOLOCKDIR" and self._run_elevated is not None:
+        asked = _verdict(out) == "NOLOCKDIR" and self._run_elevated is not None
+        if asked:
+            assert self._run_elevated is not None
             # Backup destinations are usually root-owned, so the unprivileged
             # attempt failing is the ordinary case rather than an error.
             rc, out, err = self._run_elevated(
                 self._acquire_script(name, payload, token)
             )
+        if elevation_refused(rc, out, err, asked):
+            raise RemoteLockUnavailable(elevation_refused_message(self._root, rc, err))
         verdict = _verdict(out)
         if verdict.startswith("UNSAFE"):
             # Never elevated: the refusal is about the store, not the account.
