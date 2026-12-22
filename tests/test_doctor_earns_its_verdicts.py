@@ -26,10 +26,13 @@ not check, or that were not OK:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 from pathlib import Path
 from unittest.mock import MagicMock
+
+import pytest
 
 
 from btrfs_backup_ng import __util__
@@ -464,3 +467,55 @@ class TestTheRecentFailuresCheck:
         findings = doctor._check_recent_failures()
 
         assert any(f.severity == DiagnosticSeverity.WARN for f in findings)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can remove any record")
+class TestAFixWhoseRecordStaysIsNotDone:
+    """The record beside the lock file is removed after the pin. Where it
+    could not be, the fix answered ``True`` all the same: the result of the
+    removal was never read."""
+
+    @staticmethod
+    def _no_elevation(monkeypatch):
+        def refuse(**_kwargs):
+            raise __util__.AbortError("sudo is not installed")
+
+        monkeypatch.setattr(__util__, "sudo_argv", refuse)
+
+    @staticmethod
+    def _sealed(record: Path):
+        record.parent.chmod(0o555)
+        return record.parent
+
+    def test_the_entry_of_a_deleted_snapshot(self, tmp_path, monkeypatch, caplog):
+        doctor = _doctor_with_lock_file(
+            tmp_path, monkeypatch, {"gone": {"locks": ["/dest"]}}
+        )
+        (doctor._where / "gone").rmdir()
+        sealed = self._sealed(_record(doctor._where, "gone", "/dest"))
+        self._no_elevation(monkeypatch)
+        try:
+            with caplog.at_level(logging.WARNING):
+                assert [r.success for r in _apply(doctor)] == [False]
+        finally:
+            sealed.chmod(0o755)
+        assert _ledger(doctor._where) == {}
+        assert len(_records(doctor._where)) == 1
+        assert "could not be removed from the lock store" in caplog.text
+        assert "sudo is not installed" in caplog.text
+        assert "still held" not in caplog.text
+
+    def test_a_pin_whose_holder_is_gone(self, tmp_path, monkeypatch):
+        doctor = _doctor_with_lock_file(
+            tmp_path, monkeypatch, {"snap-1": {"locks": ["restore:dead"]}}
+        )
+        sealed = self._sealed(
+            _record(doctor._where, "snap-1", "restore:dead", age=DEAD)
+        )
+        self._no_elevation(monkeypatch)
+        try:
+            assert [r.success for r in _apply(doctor)] == [False]
+        finally:
+            sealed.chmod(0o755)
+        assert _ledger(doctor._where) == {}
+        assert len(_records(doctor._where)) == 1
