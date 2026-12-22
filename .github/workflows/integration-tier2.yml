@@ -25,6 +25,7 @@ on:
       - "tests/integration/tier2/**"
       - "src/btrfs_backup_ng/endpoint/**"
       - "src/btrfs_backup_ng/core/**"
+      - "src/btrfs_backup_ng/sshutil/**"
       - "src/btrfs_backup_ng/__util__.py"
 
 jobs:
