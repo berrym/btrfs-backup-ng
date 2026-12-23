@@ -738,13 +738,14 @@ class TestCommandsThatWorkOnThisMachine:
     def _opened(self, monkeypatch, module, *, present=True, snapshots=("far-1",)):
         """The module's way to a volume on another host, replaced by a source
         that records what is done with it; this machine's way forbidden."""
-        seen = SimpleNamespace(opened=[], snapshots=0)
+        seen = SimpleNamespace(opened=[], snapshots=0, steps=[], refused={})
 
         class Source:
             config = {"path": "/srv/data/.snapshots"}
 
             def snapshot(self):
                 seen.snapshots += 1
+                seen.steps.append("snapshot")
                 return "far-new"
 
             def list_snapshots(self):
@@ -757,7 +758,17 @@ class TestCommandsThatWorkOnThisMachine:
         def forbidden(*a, **k):
             raise AssertionError("a volume on another host was resolved here")
 
+        def refusals(volume, source, kwargs, compress_override=None):
+            seen.steps.append("asked")
+            return seen.refused
+
+        def made(source, volume):
+            seen.steps.append("made")
+
         monkeypatch.setattr(module, "open_remote_source", open_remote)
+        if hasattr(module, "relay_refusals"):
+            monkeypatch.setattr(module, "relay_refusals", refusals)
+        monkeypatch.setattr(remote_source, "ensure_snapshot_dir", made)
         monkeypatch.setattr(module, "local_volume_path", forbidden)
         for name in ("create_snapshot_dir", "resolve_snapshot_dir"):
             if hasattr(module, name):
@@ -778,21 +789,45 @@ class TestCommandsThatWorkOnThisMachine:
         assert seen.opened == [(FAR, "far-", {"create": True})]
         assert seen.snapshots == 1
 
-    def test_run_takes_one_and_refuses_a_target_on_another_host(
-        self, tmp_path, monkeypatch
-    ):
-        """The target is refused by name, before it is opened; the snapshot
-        is taken, as for any target that fails."""
-        from btrfs_backup_ng.cli import run
-
-        seen = self._opened(monkeypatch, run)
+    def _stopped_at_the_targets(self, monkeypatch, module):
         reached = []
 
         def choose(spec, config, source=False):
             reached.append(spec)
             raise RuntimeError("stop here")
 
-        monkeypatch.setattr(run.endpoint, "choose_endpoint", choose)
+        monkeypatch.setattr(module.endpoint, "choose_endpoint", choose)
+        return reached
+
+    def test_run_asks_what_would_refuse_a_target_before_anything_is_made(
+        self, tmp_path, monkeypatch
+    ):
+        """The source is opened, the targets on another host are asked
+        about, and only then is the snapshot directory made and a snapshot
+        taken. Such a target is then opened like any other."""
+        from btrfs_backup_ng.cli import run
+
+        seen = self._opened(monkeypatch, run)
+        reached = self._stopped_at_the_targets(monkeypatch, run)
+        config, _ = _load(
+            tmp_path,
+            f'path = "{FAR}"\nsnapshot_prefix = "far-"',
+            '[[volumes.targets]]\npath = "ssh://nas/backup/far"\n'
+            f'[[volumes.targets]]\npath = "{tmp_path}/backup"\n',
+        )
+        run._backup_volume(config.volumes[0], config, 1)
+        assert seen.opened == [(FAR, "far-", {"write": True})]
+        assert seen.steps == ["asked", "made", "snapshot"]
+        assert reached == ["ssh://nas/backup/far", f"{tmp_path}/backup"]
+
+    def test_run_refuses_one_target_by_name_and_serves_the_other(
+        self, tmp_path, monkeypatch
+    ):
+        from btrfs_backup_ng.cli import run
+
+        seen = self._opened(monkeypatch, run)
+        seen.refused = {"ssh://nas/backup/far": "nas asks for a sudo password"}
+        reached = self._stopped_at_the_targets(monkeypatch, run)
         config, _ = _load(
             tmp_path,
             f'path = "{FAR}"\nsnapshot_prefix = "far-"',
@@ -801,20 +836,19 @@ class TestCommandsThatWorkOnThisMachine:
         )
         done, _stats, errors = run._backup_volume(config.volumes[0], config, 1)
         assert done is False
-        assert seen.opened == [(FAR, "far-", {"create": True})]
         assert seen.snapshots == 1
         assert reached == [f"{tmp_path}/backup"]
-        assert any(
-            "ssh://nas/backup/far" in e and "is not supported yet" in e for e in errors
-        ), errors
+        assert any("nas asks for a sudo password" in e for e in errors), errors
 
-    def test_run_with_no_target_that_is_served_takes_no_snapshot(
+    def test_run_with_no_target_that_can_be_served_takes_no_snapshot(
         self, tmp_path, monkeypatch
     ):
-        """One would be taken on every run for nothing to receive."""
+        """One would be taken on every run for nothing to receive. Nothing
+        is made on the host either."""
         from btrfs_backup_ng.cli import run
 
         seen = self._opened(monkeypatch, run)
+        seen.refused = {"ssh://nas/backup/far": "nas asks for a sudo password"}
         config, _ = _load(
             tmp_path,
             f'path = "{FAR}"\nsnapshot_prefix = "far-"',
@@ -822,18 +856,30 @@ class TestCommandsThatWorkOnThisMachine:
         )
         done, _stats, errors = run._backup_volume(config.volumes[0], config, 1)
         assert done is False
-        assert seen.opened == [] and seen.snapshots == 0
-        assert any("so no snapshot of it was taken" in e for e in errors), errors
+        assert seen.steps == ["asked"] and seen.snapshots == 0
+        assert any(
+            "nas asks for a sudo password" in e
+            and "so no snapshot of it was taken" in e
+            for e in errors
+        ), errors
+
+    def test_a_target_written_twice_is_not_two_that_can_be_served(
+        self, tmp_path, monkeypatch
+    ):
+        from btrfs_backup_ng.cli import run
+
+        seen = self._opened(monkeypatch, run)
+        seen.refused = {"ssh://nas/backup/far": "nas asks for a sudo password"}
+        twice = '[[volumes.targets]]\npath = "ssh://nas/backup/far"\n' * 2
+        config, _ = _load(tmp_path, f'path = "{FAR}"\nsnapshot_prefix = "far-"', twice)
+        done, _stats, _errors = run._backup_volume(config.volumes[0], config, 1)
+        assert done is False and seen.snapshots == 0
 
     def test_transfer_opens_it_as_the_source_of_a_backup(self, tmp_path, monkeypatch):
         from btrfs_backup_ng.cli import transfer as command
 
         seen = self._opened(monkeypatch, command)
-        monkeypatch.setattr(
-            command.endpoint,
-            "choose_endpoint",
-            lambda *a, **k: pytest.fail("the target was opened"),
-        )
+        reached = self._stopped_at_the_targets(monkeypatch, command)
         config = _config(
             tmp_path,
             f'path = "{FAR}"\nsnapshot_prefix = "far-"',
@@ -841,7 +887,26 @@ class TestCommandsThatWorkOnThisMachine:
         )
         assert main(["-c", str(config), "transfer"]) == 1
         assert seen.opened == [(FAR, "far-", {"write": True})]
-        assert seen.snapshots == 0
+        assert seen.snapshots == 0 and "made" not in seen.steps
+        assert reached == ["ssh://nas/backup/far"]
+
+    def test_transfer_refuses_a_target_that_cannot_be_relayed_unopened(
+        self, tmp_path, monkeypatch, caplog, capsys
+    ):
+        from btrfs_backup_ng.cli import transfer as command
+
+        seen = self._opened(monkeypatch, command)
+        seen.refused = {"ssh://nas/backup/far": "nas asks for a sudo password"}
+        reached = self._stopped_at_the_targets(monkeypatch, command)
+        config = _config(
+            tmp_path,
+            f'path = "{FAR}"\nsnapshot_prefix = "far-"',
+            '[[volumes.targets]]\npath = "ssh://nas/backup/far"\n',
+        )
+        with caplog.at_level("ERROR"):
+            assert main(["-c", str(config), "transfer"]) == 1
+        assert reached == []
+        assert "nas asks for a sudo password" in self._said(caplog, capsys)
 
     def test_transfer_of_one_never_backed_up_sends_nothing(
         self, tmp_path, monkeypatch, caplog, capsys
@@ -918,8 +983,8 @@ class TestCommandsThatWorkOnThisMachine:
         said = self._said(caplog, capsys)
         assert "Failed to prepare source endpoint: far is not reachable" in said
 
-    def test_estimate_refuses_a_target_on_another_host_unopened(
-        self, tmp_path, monkeypatch, caplog, capsys
+    def test_estimate_for_a_target_on_another_host_reads_the_source(
+        self, tmp_path, monkeypatch
     ):
         from btrfs_backup_ng.cli import estimate as command
 
@@ -927,15 +992,17 @@ class TestCommandsThatWorkOnThisMachine:
         config = _config(
             tmp_path,
             f'path = "{FAR}"\nsnapshot_prefix = "far-"',
-            '[[volumes.targets]]\npath = "ssh://nas/backup/far"\n',
+            '[[volumes.targets]]\npath = "ssh://nas.invalid/backup/far"\n',
         )
-        with caplog.at_level("ERROR"):
-            assert main(["-c", str(config), "estimate", "--volume", FAR]) == 1
-        assert seen.opened == []
-        assert "is not supported yet" in self._said(caplog, capsys)
+        main(["-c", str(config), "estimate", "--volume", FAR])
+        assert seen.opened == [(FAR, "far-", {})]
 
     @pytest.mark.parametrize("command", ["run", "transfer"])
-    def test_a_dry_run_says_which_target_would_be_refused(self, tmp_path, command):
+    def test_a_dry_run_opens_no_connection_to_say_what_would_be_refused(
+        self, tmp_path, command
+    ):
+        """What refuses a target on another host is asked of the hosts, and
+        a dry run asks nothing of them."""
         config = _config(
             tmp_path,
             f'path = "{FAR}"\nsnapshot_prefix = "far-"',
@@ -944,8 +1011,7 @@ class TestCommandsThatWorkOnThisMachine:
         )
         rc, said = _command("-c", str(config), command, "--dry-run")
         assert rc == 0, said
-        assert said.count("WOULD BE REFUSED") == 1
-        assert "WOULD BE REFUSED -- ssh://nas/backup/far is a target on another" in said
+        assert "ssh://nas/backup/far" in said and "WOULD BE REFUSED" not in said
         assert sorted(p.name for p in tmp_path.iterdir()) == ["config.toml"]
 
     @pytest.mark.parametrize("command", ["run", "snapshot", "transfer"])
@@ -1088,23 +1154,26 @@ class TestWhatLooksAtTheConfiguration:
 
         monkeypatch.setattr(__util__, "backup_volume_problems", forbidden)
 
-    def test_validate_asks_nothing_here_and_knows_which_target_is_refused(
-        self, monkeypatch
-    ):
+    def test_validate_asks_nothing_here_or_there(self, monkeypatch):
         """Nothing on this machine says anything about it, and `validate`
-        opens no connection. What `run` will refuse is known from the file."""
+        opens no connection: what would refuse a target on another host is
+        `doctor`'s to ask."""
         from btrfs_backup_ng.cli import config_cmd
         from btrfs_backup_ng.config.schema import TargetConfig
 
         self._forbid(monkeypatch)
+        monkeypatch.setattr(
+            remote_source,
+            "relay_problems",
+            lambda *a, **k: pytest.fail("a host was asked"),
+        )
         far = _far()
         assert config_cmd._volume_readiness_problems(far) == []
         far.targets = [
             TargetConfig(path="/backup/far"),
             TargetConfig(path="ssh://nas/backup/far"),
         ]
-        (problem,) = config_cmd._volume_readiness_problems(far)
-        assert "ssh://nas/backup/far" in problem and "not supported yet" in problem
+        assert config_cmd._volume_readiness_problems(far) == []
 
     def test_validate_does_not_give_the_all_clear(self, tmp_path):
         """It did not look, and says so, with what does."""
@@ -1119,15 +1188,18 @@ class TestWhatLooksAtTheConfiguration:
         assert f"Not examined: 1 volume(s) on another host ({FAR})" in said
         assert "`doctor` asks their hosts" in said
 
-    def test_validate_of_a_target_that_is_refused_is_not_ready(self, tmp_path):
+    def test_validate_of_a_target_on_another_host_is_not_examined_either(
+        self, tmp_path
+    ):
         config = _config(
             tmp_path,
             f'path = "{FAR}"\nsnapshot_prefix = "far-"',
             '[[volumes.targets]]\npath = "ssh://nas/backup/far"\n',
         )
         rc, said = _command("-c", str(config), "config", "validate")
-        assert rc == 2, said
-        assert "ssh://nas/backup/far is a target on another host" in said
+        assert rc == 0, said
+        assert "is a target on another host" not in said
+        assert f"Not examined: 1 volume(s) on another host ({FAR})" in said
 
     def test_validate_beside_a_local_volume_clears_only_that_one(self, tmp_path):
         local = tmp_path / "vol"
@@ -1244,7 +1316,7 @@ class TestAVolumeBtrbkHasOnAnotherHost:
         )
         said = [w for w in warnings if "is a volume on another host" in w]
         assert len(said) == 1
-        assert "a target on another host is refused for it" in said[0]
+        assert "both hosts must then run `sudo btrfs` without a password" in said[0]
         assert "to write the lock store in it" in said[0]
 
     @pytest.mark.parametrize(

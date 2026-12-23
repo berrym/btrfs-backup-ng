@@ -177,7 +177,8 @@ class TestLegacyModeDetection:
             (["--version"], False),
             ([], False),
             # Edge cases
-            (["ssh://user@host:/path"], False),  # URL scheme, not path
+            (["ssh://user@host/path"], True),  # a subvolume on another host
+            (["raw:///backup"], False),  # no other URL is a source
             (["-v", "run"], False),
         ],
     )

@@ -34,6 +34,7 @@ from threading import Lock
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Dict,
     Iterator,
     List,
@@ -378,27 +379,123 @@ def _build_receive_command(
     return f"exec sh -c {shlex.quote(script)}"
 
 
+#: How a process ends when what it writes to has gone: SIGPIPE, as the
+#: status of a child (-13) or of a shell that ran it (141). Not ssh's 255:
+#: that is also how a connection that was lost ends, which is a failure of
+#: the send's own.
+_ENDED_BY_ITS_READER = (-13, 141)
+
+
+def relay_needs_passwordless_sudo(host: Any) -> str:
+    """Why a transfer from one host to another is refused where ``host``
+    asks for a sudo password."""
+    return (
+        f"A transfer from one host to another through this machine needs "
+        f"`sudo btrfs` on {host} to run without a password, and it asks for "
+        f"one. Grant the account passwordless sudo for /usr/bin/btrfs on "
+        f"{host}. Nothing was transferred."
+    )
+
+
+def _stop_unread(*processes: Any) -> None:
+    """Stop what was started to feed a receive that then did not start. A
+    send left with nothing reading it blocks on a full pipe until this
+    process exits: on another host, a `btrfs send` per attempt."""
+    for process in processes:
+        if process is None or process.poll() is not None:
+            continue
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except Exception:  # noqa: BLE001 - it is killed next
+            process.kill()
+
+
+def _exit_order(send: Any, receive: Any) -> Callable[[], Optional[str]]:
+    """Watch which of the two ends first, to the moment and not to the second
+    a loop looks at them: the end that failed is followed by the other within
+    a round trip of the network. Returns what says "send" or "receive" once
+    both have ended, or None where it cannot be told."""
+    ended: Dict[str, float] = {}
+
+    def watch(name: str, process: Any) -> None:
+        try:
+            process.wait()
+        except Exception:  # noqa: BLE001 - then it is not told
+            return
+        ended.setdefault(name, time.monotonic())
+
+    watchers = [
+        threading.Thread(target=watch, args=pair, daemon=True)
+        for pair in (("send", send), ("receive", receive))
+    ]
+    for watcher in watchers:
+        watcher.start()
+
+    def first() -> Optional[str]:
+        for watcher in watchers:
+            watcher.join(timeout=2)
+        if len(ended) < 2 or ended["send"] == ended["receive"]:
+            return None
+        return min(ended, key=lambda name: ended[name])
+
+    return first
+
+
+def _relayed(snapshot: Any) -> bool:
+    """Whether ``snapshot`` is on another host's btrfs, so that its send is
+    that host's and its stream is passed on by this machine."""
+    return callable(getattr(getattr(snapshot, "endpoint", None), "send_to_relay", None))
+
+
+def _hop_failure(what: str, host: Any, code: Any, said: Optional[str]) -> str:
+    """Which end of a transfer between two hosts failed, and what it said."""
+    reason = f": {said}" if said else ""
+    if what == "send" and code == COMPRESSOR_FAILED:
+        return f"the compressor of the stream on {host} failed{reason}"
+    return f"the btrfs {what} on {host} failed (exit {code}){reason}"
+
+
 def _compressed_send_script(remote_send: str, compressor: str) -> str:
-    """The remote half of a compressed restore: ``<send> | <compressor>``, exiting
-    with the SEND's status.
+    """``<send> | <compressor>`` on the sending host, exiting with the SEND's
+    status, or with ``COMPRESSOR_FAILED`` where the compressor failed.
 
     A pipeline exits with its last stage's status, so ``btrfs send`` failing
     ("cannot find parent subvolume", a path that is not a subvolume) would come
-    back as the compressor's 0 and the local side would learn of it only from
-    an empty stream. The send's status is written to a side descriptor inside
-    the pipeline and becomes the script's exit status; the compressed bytes go
-    to the original stdout through another. Every construct is POSIX -- the
-    remote's ``sh`` is dash or busybox ash as often as bash -- and the send is
-    the first stage, so a ``sudo -S`` in it still reads its password from the
-    ssh session's stdin. Runs under ``sh -c`` so the login shell need not be
-    POSIX itself.
+    back as the compressor's 0 and the receiving side would learn of it only
+    from an empty stream. Both statuses are written to a side descriptor inside
+    the pipeline; the compressed bytes go to the original stdout through
+    another. A compressor that failed is said first: a send that then ended
+    because nothing read it did not fail, and its status would name the wrong
+    program. A compressor that itself ended because nothing read it (SIGPIPE)
+    did not fail either: the status is then the send's. Every construct is POSIX -- the host's ``sh`` is dash or busybox
+    ash as often as bash -- and the send is the first stage, so a ``sudo -S``
+    in it still reads its password from the ssh session's stdin. Runs under
+    ``sh -c`` so the login shell need not be POSIX itself.
     """
+    # No `!` anywhere: a csh login shell on the host expands one in the
+    # command line it is handed, inside quotes too.
     script = (
         "exec 3>&1; "
-        f"s=$( {{ {{ {remote_send}; echo $? >&4; }} | {compressor} >&3; }} 4>&1 ); "
-        'exit "$s"'
+        f'r=$( {{ {{ {remote_send}; echo "$?" >&4; }} | '
+        f"{{ {compressor} >&3; c=$?; "
+        # 141: it lost its reader. That is the reader's failure.
+        '[ "$c" -eq 0 ] || { [ "$c" -eq 141 ] && echo P >&4; } || echo F >&4; '
+        "}; } 4>&1 ); "
+        'case "$r" in *F*) '
+        'echo "the compressor of the stream failed on this host" >&2; '
+        f"exit {COMPRESSOR_FAILED};; esac; "
+        's=$(printf %s "$r" | tr -cd 0-9); s=${s:-1}; '
+        # A send that finished, compressed into nothing that read it, is
+        # not a stream that arrived.
+        'case "$r" in *P*) [ "$s" -ne 0 ] || s=141;; esac; exit "$s"'
     )
     return f"sh -c {shlex.quote(script)}"
+
+
+#: The status of a compressed send whose compressor failed. Not one a shell
+#: gives a signal (128 and up) and not one btrfs uses.
+COMPRESSOR_FAILED = 90
 
 
 #: How long a transfer may move NO bytes before it is treated as stuck.
@@ -1398,8 +1495,54 @@ class SSHEndpoint(Endpoint):
         ``btrfs receive`` to consume (mirrors the raw+ssh restore, which reads its stream
         back over ssh). Incremental restore threads ``-p <parent>``.
         """
+        remote_str, ssh_base, password = self._remote_send(snapshot, parent, clones)
+        compress_method = self._stream_compress_method()
+        if compress_method:
+            return self._compressed_remote_send(
+                remote_str, ssh_base, compress_method, password
+            )
+        return self._open_remote_send(ssh_base + [remote_str], password)
+
+    def send_to_relay(
+        self, snapshot: Any, parent: Any = None, compress: Optional[str] = None
+    ) -> subprocess.Popen[Any]:
+        """The send of a transfer whose receive is on another host too.
+
+        The stream comes out of this host and goes into the other through
+        this machine, which only passes it on. With ``compress`` it is
+        compressed on this host and comes out compressed: the receiving host
+        undoes it, and nothing is decompressed and compressed again between.
+        The exit status is the send's (``_compressed_send_script``).
+        """
+        remote_str, ssh_base, _none = self._remote_send(
+            snapshot, parent, None, relay=True
+        )
+        if compress:
+            from ..core.transfer import COMPRESSION_PROGRAMS
+
+            compressor = " ".join(
+                shlex.quote(part) for part in COMPRESSION_PROGRAMS[compress]["compress"]
+            )
+            remote_str = _compressed_send_script(remote_str, compressor)
+        return self._open_remote_send(ssh_base + [remote_str], None)
+
+    def _remote_send(
+        self,
+        snapshot: Any,
+        parent: Any,
+        clones: Optional[List[Any]],
+        relay: bool = False,
+    ) -> Tuple[str, List[str], Optional[str]]:
+        """The ``btrfs send`` to run on the host, the ssh to run it through,
+        and the sudo password it reads first where the host asks for one.
+
+        For a ``relay`` a host that asks for one is refused, before any is
+        looked for or prompted for, and the send carries the flags a send on
+        this machine would (``btrfs_flags``)."""
         remote_snap = self._normalize_path(snapshot.get_path())
         argv: List[str] = ["btrfs", "send"]
+        if relay:
+            argv += self.btrfs_flags
         if parent is not None:
             argv += ["-p", self._normalize_path(parent.get_path())]
         for clone in clones or []:
@@ -1422,6 +1565,8 @@ class SSHEndpoint(Endpoint):
         # up to a host you cannot restore from is the worst way for this to fail,
         # because nothing reveals it until the day it matters.
         needs_password = any(part == "-S" for part in remote_cmd)
+        if needs_password and relay:
+            raise __util__.AbortError(relay_needs_passwordless_sudo(self.hostname))
         password = self._get_sudo_password() if needs_password else None
         if needs_password and not password:
             raise __util__.AbortError(
@@ -1430,14 +1575,11 @@ class SSHEndpoint(Endpoint):
                 f"BTRFS_BACKUP_SUDO_PASSWORD, or grant the remote user "
                 f"passwordless sudo for /usr/bin/btrfs."
             )
+        return remote_str, ssh_base, password
 
-        compress_method = self._stream_compress_method()
-        if compress_method:
-            return self._compressed_remote_send(
-                remote_str, ssh_base, compress_method, password
-            )
-
-        ssh_cmd = ssh_base + [remote_str]
+    def _open_remote_send(
+        self, ssh_cmd: List[str], password: Optional[str]
+    ) -> subprocess.Popen[Any]:
         logger.debug("Remote btrfs send over ssh: %s", " ".join(ssh_cmd))
 
         # stderr -> a pipe drained as it is written (core.transfer.StderrTail),
@@ -1453,7 +1595,9 @@ class SSHEndpoint(Endpoint):
         process = track_child(
             subprocess.Popen(
                 ssh_cmd,
-                stdin=subprocess.PIPE if password else None,
+                # Never this process's own: an ssh that holds the terminal
+                # for the length of a transfer reads what is typed at it.
+                stdin=subprocess.PIPE if password else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
@@ -4432,9 +4576,15 @@ print(json.dumps(result))
         parent_path: Optional[str] = None,
         max_wait_time: int = DEFAULT_TRANSFER_TIMEOUT,
         show_progress: bool = False,
+        relayed: Optional[Tuple[Any, Any]] = None,
         **kwargs: Any,
     ) -> bool:
-        """Direct SSH transfer for btrfs-backup-ng, using robust logic and logging."""
+        """Direct SSH transfer for btrfs-backup-ng, using robust logic and logging.
+
+        ``relayed`` is the snapshot and its parent where they are on another
+        host: the send is then that host's (``send_to_relay``) and nothing
+        about the snapshot is looked for on this machine, where it is not.
+        """
         logger.debug("Entering _try_direct_transfer")
         logger.debug(f"Source path: {source_path}")
         logger.debug(f"Destination path: {dest_path}")
@@ -4454,8 +4604,9 @@ print(json.dumps(result))
         # Recorded BEFORE the transfer, for the reason above.
         artifact_preexisted = self.artifact_exists(dest_path, received_name)
 
-        # Check if source path exists
-        if not os.path.exists(source_path):
+        # Check if source path exists. One on another host is not here to
+        # be looked for: its host's send says so if it is gone.
+        if relayed is None and not os.path.exists(source_path):
             logger.error(f"Source path does not exist: {source_path}")
             return False
 
@@ -4481,6 +4632,9 @@ print(json.dumps(result))
         if self.config.get("ssh_sudo", False) and not diagnostics.get(
             "passwordless_sudo", False
         ):
+            if relayed is not None:
+                # That route builds its send as a local shell pipeline.
+                raise __util__.AbortError(relay_needs_passwordless_sudo(self.hostname))
             logger.info("Using sudo credential caching for password-based sudo")
             return self._try_sudo_cached_transfer(
                 source_path=source_path,
@@ -4503,7 +4657,7 @@ print(json.dumps(result))
             # For now, we'll use the traditional approach but with better process management
 
             # Determine parent for incremental transfer
-            if parent_path and os.path.exists(parent_path):
+            if parent_path and (relayed is not None or os.path.exists(parent_path)):
                 logger.info(f"Using incremental transfer with parent: {parent_path}")
                 # We'll handle incremental logic in the actual send call
             else:
@@ -4517,46 +4671,68 @@ print(json.dumps(result))
             logger.info(f"Starting transfer from {source_path}...")
             start_time = time.time()
 
-            # Create the btrfs send command
-            send_cmd = ["btrfs", "send", *self.btrfs_flags]
-            if parent_path and os.path.exists(parent_path):
-                send_cmd.extend(["-p", parent_path])
-                logger.debug(f"Using incremental send with parent: {parent_path}")
-            send_cmd.append(source_path)
-
-            # `btrfs send` reads the subvolume tree and needs root, so a non-root
-            # run has to elevate exactly as every other local btrfs call in this
-            # codebase does. Without this, no ssh:// backup worked as an ordinary
-            # user at all -- measured, the send died with
-            # "ERROR: cannot open '/home'" before a byte moved, whatever else was
-            # configured. `sudo -n` is what the documented sudoers grants
-            # (NOPASSWD: /usr/bin/btrfs); running as root skips it entirely.
-            send_cmd = __util__.sudo_argv() + send_cmd
-
-            logger.debug(f"Local send command: {' '.join(send_cmd)}")
-
-            # Start the local btrfs send process
-            send_process = track_child(
-                subprocess.Popen(
-                    send_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0
+            compress_method = self._stream_compress_method()
+            self._hops: Optional[Tuple[Any, Any]] = None
+            if relayed is not None:
+                # Sent from the host the snapshot is on, compressed there:
+                # this machine passes the stream on as it comes.
+                far_snapshot, far_parent = relayed
+                send_process = far_snapshot.endpoint.send_to_relay(
+                    far_snapshot, far_parent, compress=compress_method
                 )
-            )
-            tail_stderr(
-                send_process,
-                log_as="btrfs send" if self.config.get("btrfs_debug") else None,
-            )
+                self._hops = (far_snapshot.endpoint.hostname, self.hostname)
+            else:
+                # Create the btrfs send command
+                send_cmd = ["btrfs", "send", *self.btrfs_flags]
+                if parent_path and os.path.exists(parent_path):
+                    send_cmd.extend(["-p", parent_path])
+                    logger.debug(f"Using incremental send with parent: {parent_path}")
+                send_cmd.append(source_path)
+
+                # `btrfs send` reads the subvolume tree and needs root, so a non-root
+                # run has to elevate exactly as every other local btrfs call in this
+                # codebase does. Without this, no ssh:// backup worked as an ordinary
+                # user at all -- measured, the send died with
+                # "ERROR: cannot open '/home'" before a byte moved, whatever else was
+                # configured. `sudo -n` is what the documented sudoers grants
+                # (NOPASSWD: /usr/bin/btrfs); running as root skips it entirely.
+                send_cmd = __util__.sudo_argv() + send_cmd
+
+                logger.debug(f"Local send command: {' '.join(send_cmd)}")
+
+                # Start the local btrfs send process
+                send_process = track_child(
+                    subprocess.Popen(
+                        send_cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        bufsize=0,
+                    )
+                )
+                tail_stderr(
+                    send_process,
+                    log_as="btrfs send" if self.config.get("btrfs_debug") else None,
+                )
 
             # Stages, in THIS path's order: buffer first, then compress. Built by
             # the shared chainer rather than by hand -- three hand-written copies
             # of this construction is how the same descriptor leak came to exist
             # in all three, and chain_stages releases each pipe as it hands it on.
             def _buffer(stdin):
-                if not buffer_cmd:
+                command = buffer_cmd.split() if buffer_cmd else None
+                if command is None and relayed is not None:
+                    # Both ends are ssh clients of a shared connection, and
+                    # such a client moves no bytes itself: its counters stand
+                    # still through a transfer (measured). Without a process
+                    # here that carries the stream, the stall limit would
+                    # stop a healthy transfer as one that moved nothing.
+                    command = ["cat"]
+                if command is None:
                     return None
-                logger.debug(f"Using {buffer_name} to improve transfer reliability")
+                logger.debug(f"Using {command[0]} to carry the stream")
                 return track_child(
                     subprocess.Popen(
-                        buffer_cmd.split(),
+                        command,
                         stdin=stdin,
                         stdout=subprocess.PIPE,
                         bufsize=0,
@@ -4567,11 +4743,10 @@ print(json.dumps(result))
             # The decompressor is added to the remote command by _btrfs_receive,
             # so the two halves are always configured from the same value -- the
             # missing half is what made this option a no-op for ssh:// targets.
-            # Nothing changes when compression is off.
-            compress_method = self._stream_compress_method()
-
+            # Nothing changes when compression is off. A stream from another
+            # host arrives compressed already (``send_to_relay``).
             def _compress(stdin):
-                if not compress_method:
+                if not compress_method or relayed is not None:
                     return None
                 from ..core.transfer import COMPRESSION_PROGRAMS
 
@@ -4591,10 +4766,14 @@ print(json.dumps(result))
 
             from ..core.transfer import chain_stages
 
-            pipe_output, stage_list = chain_stages(
-                send_process.stdout,
-                [("buffer", _buffer), ("compress", _compress)],
-            )
+            try:
+                pipe_output, stage_list = chain_stages(
+                    send_process.stdout,
+                    [("buffer", _buffer), ("compress", _compress)],
+                )
+            except BaseException:
+                _stop_unread(send_process)
+                raise
             staged = dict(stage_list)
             buffer_process = staged.get("buffer")
             compress_process = staged.get("compress")
@@ -4603,12 +4782,17 @@ print(json.dumps(result))
             logger.debug("Starting remote btrfs receive process")
             # Pass the method that was actually used, not the configured one:
             # if compression was skipped, the remote must not decompress.
-            receive_process = self._btrfs_receive(
-                dest_path, pipe_output, decompress=compress_method
-            )
+            try:
+                receive_process = self._btrfs_receive(
+                    dest_path, pipe_output, decompress=compress_method
+                )
+            except BaseException:
+                _stop_unread(send_process, *staged.values())
+                raise
 
             if not receive_process:
                 logger.error("Failed to start remote receive process")
+                _stop_unread(send_process, *staged.values())
                 return False
 
             # Use the new enhanced monitoring system
@@ -4625,7 +4809,11 @@ print(json.dumps(result))
             }
 
             # Choose monitoring system based on configuration
-            use_simple_progress = self.config.get("simple_progress", True)
+            # A transfer between two hosts is watched by the one monitor that
+            # says which of them failed.
+            use_simple_progress = (
+                self.config.get("simple_progress", True) or relayed is not None
+            )
             if use_simple_progress:
                 logger.debug(
                     "SYSTEM: Using simplified monitoring system for basic process tracking (default)..."
@@ -4851,6 +5039,9 @@ print(json.dumps(result))
             parent_path = str(parent.get_path())
             logger.debug("Parent snapshot path: %s", parent_path)
 
+        # A snapshot on another host is sent from there (``_relayed``).
+        relayed = _relayed(snapshot)
+
         # The destination is NOT created here (34904c6, extended to remote):
         # an unmounted remote NFS share or secondary mount would take the
         # backup onto the remote ROOT filesystem, exactly the local failure
@@ -4910,6 +5101,7 @@ print(json.dumps(result))
                         parent_path=parent_path,
                         max_wait_time=timeout,
                         show_progress=show_progress,
+                        relayed=(snapshot, parent) if relayed else None,
                     )
 
                     if success:
@@ -5595,6 +5787,13 @@ print(json.dumps(result))
         #: When the local send exited, if it has; see _unbounded_tail_expired.
         send_exit_time: Optional[float] = None
         stall_detection = stall_limit > 0 and last_bytes is not None
+        first_ended: Optional[str] = None
+        # Asked only where the answer is used: between two hosts.
+        exit_order = (
+            _exit_order(send_process, receive_process)
+            if getattr(self, "_hops", None)
+            else None
+        )
 
         # Simple polling loop with timeout
         # `max_wait_time <= 0` means NO wall clock, not "zero seconds allowed".
@@ -5602,6 +5801,15 @@ print(json.dumps(result))
         # exactly what happened the first time the default became unlimited.
         while max_wait_time <= 0 or time.time() - start_time < max_wait_time:
             all_finished = True
+
+            # Which end is seen to have ended while the other still ran: the
+            # one that ended first is the one that failed, whatever status
+            # the other then ended with.
+            if first_ended is None:
+                send_ended = send_process.poll() is not None
+                receive_ended = receive_process.poll() is not None
+                if send_ended != receive_ended:
+                    first_ended = "send" if send_ended else "receive"
 
             for proc in processes_to_wait:
                 if proc.poll() is None:  # Still running
@@ -5698,28 +5906,64 @@ print(json.dumps(result))
                         proc.kill()
             return False
 
-        # Check send process
         send_code = send_process.returncode
-        if send_code != 0:
-            logger.error(f"FAILED: Send process failed with exit code {send_code}")
-            self._last_transfer_error = self._log_simple_process_error(
-                send_process, "send"
-            )
-            return False
-
-        logger.info("SUCCESS: Send process completed successfully")
-
-        # Check receive process. The receive exit code is AUTHORITATIVE: a nonzero
-        # `btrfs receive` means the stream was not fully applied, so the transfer
-        # failed regardless of whether a (partial) subvolume exists at the path.
         receive_code = receive_process.returncode
+        hops = getattr(self, "_hops", None)
+        both_failed = send_code != 0 and receive_code != 0
+        if both_failed and first_ended is None and exit_order is not None:
+            first_ended = exit_order()
+        # A send that ended because nothing read it any more did not fail:
+        # the receive did, and the receive's words are the reason. Known from
+        # the receive having ended first, or from the send's status where it
+        # is one only a lost reader gives.
+        receive_first = both_failed and (
+            first_ended == "receive" or send_code in _ENDED_BY_ITS_READER
+        )
+        if both_failed and hops and not receive_first and first_ended != "send":
+            # Neither was seen to end before the other. Both are said.
+            self._last_transfer_error = "; ".join(
+                _hop_failure(
+                    what,
+                    host,
+                    code,
+                    self._log_simple_process_error(process, what),
+                )
+                for what, host, code, process in (
+                    ("send", hops[0], send_code, send_process),
+                    ("receive", hops[1], receive_code, receive_process),
+                )
+            )
+            logger.error("FAILED: %s", self._last_transfer_error)
+            return False
+        if send_code != 0 and not receive_first:
+            if not hops:
+                logger.error(f"FAILED: Send process failed with exit code {send_code}")
+            said = self._log_simple_process_error(send_process, "send")
+            self._last_transfer_error = said
+            if hops:
+                self._last_transfer_error = _hop_failure(
+                    "send", hops[0], send_code, said
+                )
+                logger.error("FAILED: %s", self._last_transfer_error)
+            return False
+        if not receive_first:
+            logger.info("SUCCESS: Send process completed successfully")
+
+        # The receive exit code is AUTHORITATIVE: a nonzero `btrfs receive`
+        # means the stream was not fully applied, so the transfer failed
+        # regardless of whether a (partial) subvolume exists at the path.
         if receive_code != 0:
-            logger.error(
-                f"FAILED: Receive process failed with exit code {receive_code}"
-            )
-            self._last_transfer_error = self._log_simple_process_error(
-                receive_process, "receive"
-            )
+            if not hops:
+                logger.error(
+                    f"FAILED: Receive process failed with exit code {receive_code}"
+                )
+            said = self._log_simple_process_error(receive_process, "receive")
+            self._last_transfer_error = said
+            if hops:
+                self._last_transfer_error = _hop_failure(
+                    "receive", hops[1], receive_code, said
+                )
+                logger.error("FAILED: %s", self._last_transfer_error)
             return False
         logger.info("SUCCESS: Receive process completed successfully")
 

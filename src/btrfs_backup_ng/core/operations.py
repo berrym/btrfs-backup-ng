@@ -299,15 +299,6 @@ def _send_snapshot(
     )
 
     try:
-        logger.debug("Starting send process from %s", snapshot.endpoint)
-        send_process = snapshot.endpoint.send(snapshot, parent=parent, clones=clones)
-
-        if send_process is None:
-            logger.error("Failed to start send process - send_process is None")
-            raise __util__.SnapshotTransferError("Send process failed to start")
-
-        logger.debug("Send process started successfully")
-
         # Check if using SSH destination
         is_ssh_endpoint = (
             hasattr(destination_endpoint, "_is_remote")
@@ -322,6 +313,23 @@ def _send_snapshot(
         use_direct_pipe = is_ssh_endpoint and hasattr(
             destination_endpoint, "send_receive"
         )
+
+        # An ssh destination runs the send itself (``send_receive``), from
+        # wherever the snapshot is. One started here as well was started to
+        # be stopped: a second `btrfs send` of the same snapshot, and for a
+        # snapshot on another host one begun there and left to notice that
+        # its reader had gone.
+        if not use_direct_pipe:
+            logger.debug("Starting send process from %s", snapshot.endpoint)
+            send_process = snapshot.endpoint.send(
+                snapshot, parent=parent, clones=clones
+            )
+
+            if send_process is None:
+                logger.error("Failed to start send process - send_process is None")
+                raise __util__.SnapshotTransferError("Send process failed to start")
+
+            logger.debug("Send process started successfully")
 
         # Get compression, rate limit, and progress options
         compress = options.get("compress", "none")

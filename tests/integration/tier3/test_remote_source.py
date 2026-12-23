@@ -488,19 +488,6 @@ class TestBackingItUp:
         assert len(source.snapshots()) == 3
         assert source.records() == []
 
-    def test_a_target_on_another_host_is_refused_and_the_other_served(self, source):
-        raw = source.tmp / "raw"
-        raw.mkdir()
-        elsewhere = f"ssh://{REMOTE_SPEC}{source.base}/received"
-        config = source.config(f"raw://{raw}", elsewhere)
-        rc, said = source.cli(config, "run")
-        assert rc != 0, said
-        assert f"{elsewhere} is a target on another host" in said
-        assert "is not supported yet" in said
-        (taken,) = source.snapshots()
-        assert _streams(raw) == [f"{taken}.btrfs"]
-        assert remote_sh(f"ls '{source.base}'").stdout.split() == ["vol"]
-
 
 class TestATransferThatFailed:
     """The target is made immutable, which stops root as well."""
@@ -725,3 +712,235 @@ class TestARunThatIsInterrupted:
         finally:
             if kind == "raw+ssh":
                 raw_remote_sh(f"rm -rf '{there}'")
+
+
+@dataclass
+class Relay:
+    """A target on the remote host for a volume on the remote host: two
+    connections from this machine, and a stream that goes from one into the
+    other through it."""
+
+    source: Source
+    there: str
+
+    @property
+    def url(self) -> str:
+        return f"ssh://{REMOTE_SPEC}{self.there}"
+
+    def config(self, more: str = "") -> Path:
+        path = self.source.tmp / "relay.toml"
+        path.write_text(
+            f'[[volumes]]\npath = "{self.source.url}"\nsnapshot_prefix = "far-"\n'
+            'ssh_sudo = true\nsnapshot_dir = ".snaps"\n\n'
+            f'[[volumes.targets]]\npath = "{self.url}"\nssh_sudo = true\n{more}\n'
+        )
+        return path
+
+    def received(self) -> list[str]:
+        return sorted(remote_sh(f"ls '{self.there}'").stdout.split())
+
+    def running(self, what: str) -> list[str]:
+        """The btrfs sends or receives of this rig running on the host."""
+        done = remote_sh(
+            f"ps -eo pid=,command= | grep -F 'btrfs {what}' | "
+            f"grep -F '{self.source.base}/' | grep -v grep"
+        )
+        return done.stdout.splitlines()
+
+    def same(self, snapshot: str, name: str) -> bool:
+        done = remote_sh(
+            f"cmp '{self.source.base}/vol/.snaps/{snapshot}/{name}' "
+            f"'{self.there}/{snapshot}/{name}'"
+        )
+        return done.returncode == 0
+
+    def start(self, config: Path) -> subprocess.Popen:
+        exe = os.environ.get("BBNG_TEST_CLI") or shutil.which("btrfs-backup-ng")
+        return subprocess.Popen(
+            [exe, "-c", str(config), "run"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env={**os.environ, "COLUMNS": "250"},
+        )
+
+    def in_flight(self, run: subprocess.Popen, before: int) -> str:
+        """Wait until the host is receiving, and say what."""
+        deadline = time.monotonic() + 120
+        while len(self.received()) <= before or not self.running("receive"):
+            assert run.poll() is None, run.communicate()[0]
+            assert time.monotonic() < deadline, "the receive never started"
+            time.sleep(0.3)
+        return self.received()[-1]
+
+    def big(self, name: str = "big") -> None:
+        done = remote_sh(
+            f"head -c 400000000 /dev/urandom > '{self.source.base}/vol/{name}'", 600
+        )
+        assert done.returncode == 0, done.stderr
+
+
+@pytest.fixture
+def relay(source):
+    there = f"{source.base}/relay"
+    done = remote_sh(f"mkdir '{there}'")
+    assert done.returncode == 0, done.stderr
+    return Relay(source=source, there=there)
+
+
+class TestFromThatHostToAnother:
+    """``ssh://`` to ``ssh://``. The stream is sent on one connection and
+    received on another, and this machine passes it between them."""
+
+    def test_a_full_and_then_an_incremental_arrive_as_they_were_sent(self, relay):
+        source, config = relay.source, relay.config()
+        rc, said = source.cli(config, "run")
+        assert rc == 0, said
+        (first,) = source.snapshots()
+        assert relay.received() == [first]
+        assert relay.same(first, "file")
+        source.write("file", "two")
+        rc, said = source.cli(config, "run")
+        assert rc == 0, said
+        first, second = source.snapshots()
+        assert relay.received() == [first, second]
+        assert relay.same(second, "file")
+        shown = remote_sh(
+            f"sudo -n btrfs subvolume show '{relay.there}/{second}'"
+        ).stdout
+        parent = [ln for ln in shown.splitlines() if "Parent UUID" in ln][0]
+        assert parent.split()[-1] != "-", "the second was not sent as an increment"
+        assert source.records() == []
+        # Nothing of the stream was kept on this machine.
+        assert sorted(p.name for p in source.tmp.iterdir()) == ["relay.toml"]
+
+    def test_compressed_on_one_host_and_decompressed_on_the_other(self, relay):
+        source = relay.source
+        done = remote_sh(
+            f"head -c 30000000 /dev/zero > '{source.base}/vol/zeros'; "
+            f"head -c 3000000 /dev/urandom > '{source.base}/vol/noise'"
+        )
+        assert done.returncode == 0, done.stderr
+        rc, said = source.cli(relay.config('compress = "zstd"'), "--debug", "run")
+        assert rc == 0, said
+        (first,) = source.snapshots()
+        assert relay.received() == [first]
+        assert relay.same(first, "zeros") and relay.same(first, "noise")
+        # Compressed where it is sent, and not by this machine.
+        assert "zstd -c" in said.split("Remote btrfs send over ssh:", 1)[1][:1500]
+        assert "Compressing the transfer with" not in said
+
+    def test_a_target_on_this_machine_is_served_beside_it(self, relay):
+        source = relay.source
+        raw = source.tmp / "raw"
+        raw.mkdir()
+        beside = f'\n[[volumes.targets]]\npath = "raw://{raw}"\n'
+        rc, said = source.cli(relay.config(beside), "run")
+        assert rc == 0, said
+        (taken,) = source.snapshots()
+        assert relay.received() == [taken]
+        assert _streams(raw) == [f"{taken}.btrfs"]
+
+    def test_doctor_finds_nothing_that_would_refuse_it(self, relay):
+        rc, said = relay.source.cli(relay.config(), "doctor")
+        assert "asks for one" not in said and "could not be examined" not in said
+        assert f"Volume path valid: {relay.source.url}" in said, said
+        # Asked of both hosts, and neither connection left open.
+        left = sh(["pgrep", "-f", f"ssh .*{REMOTE_SPEC}"]).stdout.split()
+        assert left == [], left
+
+    def test_legacy_mode_does_the_same_backup(self, relay):
+        source = relay.source
+        exe = os.environ.get("BBNG_TEST_CLI") or shutil.which("btrfs-backup-ng")
+        refused = sh([exe, source.url, relay.url, "--ssh-sudo"])
+        assert refused.returncode != 0
+        assert "--snapshot-prefix" in " ".join(
+            (refused.stdout + refused.stderr).split()
+        )
+        # Refused before anything was made on the host.
+        assert source.snapshots("vol/.snapshots") == [] and relay.received() == []
+        assert remote_sh(f"ls -A '{source.base}/vol'").stdout.split() == ["file"]
+        done = sh([exe, source.url, relay.url, "--ssh-sudo", "-p", "leg-"])
+        assert done.returncode == 0, done.stdout + done.stderr
+        (taken,) = source.snapshots("vol/.snapshots")
+        assert taken.startswith("leg-")
+        assert relay.received() == [taken]
+
+    def test_a_receive_that_fails_is_named_as_the_end_that_failed(self, relay):
+        """The half-received subvolume is deleted under the receive. The send
+        then ends too, because nothing reads it: that is not the failure."""
+        source, config = relay.source, relay.config()
+        relay.big()
+        run = relay.start(config)
+        try:
+            taken = relay.in_flight(run, 0)
+            done = remote_sh(f"sudo -n btrfs subvolume delete '{relay.there}/{taken}'")
+            assert done.returncode == 0, done.stderr
+            said = " ".join(run.communicate(timeout=600)[0].split())
+        finally:
+            if run.poll() is None:
+                run.kill()
+        host = REMOTE_SPEC.rsplit("@", 1)[-1]
+        assert f"the btrfs receive on {host} failed" in said, said
+        assert "the btrfs send on" not in said, said
+        # The transfer is tried again, and this time it arrives.
+        assert run.returncode == 0, said
+        assert relay.received() == [taken] and relay.same(taken, "big")
+        assert source.records() == []
+
+    def test_a_send_whose_connection_is_lost_is_named_as_the_end_that_failed(
+        self, relay
+    ):
+        source, config = relay.source, relay.config()
+        relay.big()
+        run = relay.start(config)
+        try:
+            taken = relay.in_flight(run, 0)
+            hop = sh(["pgrep", "-f", f"ssh .*btrfs send .*{source.base}/vol"])
+            pids = hop.stdout.split()
+            assert pids, "the connection the send runs on was not found"
+            sh(["kill", pids[0]])
+            said = " ".join(run.communicate(timeout=600)[0].split())
+        finally:
+            if run.poll() is None:
+                run.kill()
+        host = REMOTE_SPEC.rsplit("@", 1)[-1]
+        assert f"the btrfs send on {host} failed" in said, said
+        assert "the btrfs receive on" not in said, said
+        assert run.returncode == 0, said
+        assert relay.received() == [taken] and relay.same(taken, "big")
+
+    @pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGHUP"])
+    def test_a_run_that_is_stopped_leaves_neither_end_running(self, relay, signal_name):
+        import signal
+
+        source, config = relay.source, relay.config()
+        relay.big()
+        run = relay.start(config)
+        try:
+            taken = relay.in_flight(run, 0)
+            assert relay.running("send"), "no send was running on the host"
+            run.send_signal(getattr(signal, signal_name))
+            said = run.communicate(timeout=120)[0]
+        finally:
+            if run.poll() is None:
+                run.kill()
+        assert run.returncode != 0, said
+        deadline = time.monotonic() + 20
+        while (
+            relay.running("send") or relay.running("receive")
+        ) and time.monotonic() < deadline:
+            time.sleep(0.5)
+        assert relay.running("send") == [], "a send was left running"
+        assert relay.running("receive") == [], "a receive was left running"
+        # What was half received is gone, and the snapshot is still owed.
+        assert relay.received() == [], said
+        assert source.snapshots() == [taken]
+        assert source.records() == [f"{taken} owed"]
+        left = sh(["pgrep", "-f", f"ssh .*{source.base}/"]).stdout.split()
+        assert left == [], "a connection was left open on this machine"
+        # The next run sends it.
+        rc, said = source.cli(config, "run")
+        assert rc == 0, said
+        assert taken in relay.received() and relay.same(taken, "big")
+        assert source.records() == []

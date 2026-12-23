@@ -14,6 +14,7 @@ MIT License - See LICENSE file for details.
 import argparse
 import os
 import pwd
+import re
 import sys
 import time
 import traceback
@@ -252,8 +253,8 @@ files is allowed as well."""
     )
     group.add_argument(
         "source",
-        help="Subvolume to back up: a local path. A remote (ssh://) source is not "
-        "supported; ssh:// is accepted for destinations.",
+        help="Subvolume to back up: a local path, or ssh://[user@]host/path for "
+        "one on another host, which needs --snapshot-prefix.",
     )
     group.add_argument(
         "destinations",
@@ -558,6 +559,9 @@ def prepare_source_endpoint(options):
     endpoint_kwargs = build_endpoint_kwargs(options)
     source_endpoint_kwargs = dict(endpoint_kwargs)
 
+    if str(options["source"]).startswith("ssh://"):
+        return prepare_remote_source_endpoint(options, endpoint_kwargs)
+
     source_abs = Path(options["source"]).expanduser().resolve(strict=False)
     # The source is looked at BEFORE anything derived from it is created.
     # The snapshot tree used to be built first, with parents=True, so a
@@ -569,6 +573,7 @@ def prepare_source_endpoint(options):
     if not source_abs.is_dir():
         raise __util__.AbortError(
             __util__.missing_backup_location_message("Source", source_abs)
+            + _scp_style_hint(str(options["source"]))
         )
     snapshot_dir = resolve_snapshot_folder(options, source_abs)
     refuse_silent_new_chain(options, source_abs, snapshot_dir)
@@ -604,6 +609,85 @@ def prepare_source_endpoint(options):
 
     logger.debug("Source endpoint: %s", source_endpoint)
     source_endpoint.prepare()
+    return source_endpoint
+
+
+#: ``[user@]host:/path``, the form scp and rsync take.
+_SCP_STYLE = re.compile(r"^(?P<host>[^/:\s]+):(?P<path>/.*)$")
+
+
+def _scp_style_hint(source: str) -> str:
+    """What to write instead, where the source was given as scp takes it."""
+    match = _SCP_STYLE.match(source)
+    if match is None:
+        return ""
+    return (
+        f" If {source} was meant as a subvolume on another host, write it as "
+        f"ssh://{match['host']}{match['path']}."
+    )
+
+
+def remote_source_volume(options):
+    """The volume a legacy invocation names with an ``ssh://`` source, as
+    the configuration describes one, so that everything a configured volume
+    on another host is held to holds here."""
+    from .config.loader import ConfigError, _volume_is_remote
+    from .config.schema import TargetConfig, VolumeConfig
+
+    if not options.get("snapshot_prefix"):
+        raise __util__.AbortError(
+            f"{options['source']} is a subvolume on another host, and its "
+            "snapshots need a name given here: pass --snapshot-prefix. The "
+            "default is this machine's hostname, which says nothing about a "
+            "volume on another. Nothing was created."
+        )
+    no_password_auth = options.get("no_password_auth", False) or os.environ.get(
+        "BTRFS_BACKUP_NO_PASSWORD_AUTH", ""
+    ).lower() in ("1", "true", "yes")
+    # What reaches the source reaches the destinations: the options are
+    # the invocation's, not one location's.
+    reach = {
+        "ssh_sudo": bool(options.get("ssh_sudo", False)),
+        "ssh_key": options.get("ssh_identity_file") or None,
+        "ssh_password_auth": not no_password_auth,
+    }
+    try:
+        # What is refused of a configured volume's path is refused of this.
+        _volume_is_remote(str(options["source"]))
+        return VolumeConfig(
+            path=str(options["source"]),
+            snapshot_prefix=options["snapshot_prefix"],
+            snapshot_dir=options.get("snapshot_folder") or LEGACY_SNAPSHOT_FOLDER,
+            targets=[
+                TargetConfig(path=d, **reach) for d in options.get("destinations") or []
+            ],
+            **reach,
+        )
+    except (ValueError, ConfigError) as e:
+        raise __util__.AbortError(str(e)) from e
+
+
+def prepare_remote_source_endpoint(options, endpoint_kwargs):
+    """The source endpoint for a subvolume on another host.
+
+    Opened by what `run` opens a configured one with, and refused for what
+    it refuses: a destination on another host that cannot be relayed is
+    named before the snapshot directory is made or a snapshot taken.
+    """
+    from .cli.common import open_remote_source, relay_refusals
+    from .core import remote_source
+
+    volume = remote_source_volume(options)
+    source_endpoint, _present = open_remote_source(volume, endpoint_kwargs, write=True)
+    if not options.get("no_transfer"):
+        # Asked of the destinations a transfer goes to, and of none
+        # otherwise.
+        refused = relay_refusals(volume, source_endpoint, endpoint_kwargs)
+        for problem in refused.values():
+            raise __util__.AbortError(problem)
+    if not options.get("no_snapshot"):
+        remote_source.ensure_snapshot_dir(source_endpoint, volume)
+    logger.debug("Source endpoint: %s", source_endpoint)
     return source_endpoint
 
 

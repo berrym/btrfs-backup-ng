@@ -25,6 +25,9 @@ with the original btrfs-backup tool. The source, the destination and an absolute
 \fB.snapshots\fR inside the source, or into the \fB\-f\fR folder; when that folder
 is empty while \fB.snapshots\fR holds the chain from an earlier release, the run is
 refused rather than started as a new chain, unless \fB\-\-accept\-full\-send\fR is given.
+The source may be a subvolume on another host, written
+\fBssh://\fR[\fIuser\fR@]\fIhost\fR/\fIpath\fR; its snapshots are then taken
+on that host and \fB\-\-snapshot\-prefix\fR must be given.
 .SH GLOBAL OPTIONS
 .TP
 .BR \-h ", " \-\-help

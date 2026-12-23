@@ -48,12 +48,12 @@ class TestIsLegacyMode:
         """Test that paths with slashes are legacy mode."""
         assert is_legacy_mode(["source/subdir"]) is True
 
-    def test_ssh_url_not_legacy(self):
-        """Test that SSH URLs are not legacy mode (they're handled as arguments)."""
-        # When first arg is ssh://, it's not a source path for legacy mode
-        # But actually ssh:// as first arg would be unusual - typically source comes first
-        # The function checks for :// to exclude URLs
-        assert is_legacy_mode(["ssh://user@host:/path"]) is False
+    def test_an_ssh_url_is_a_legacy_source(self):
+        """A subvolume on another host, named first, is the source of a
+        legacy invocation. No other URL is."""
+        assert is_legacy_mode(["ssh://user@host/path"]) is True
+        assert is_legacy_mode(["raw+ssh://user@host/path"]) is False
+        assert is_legacy_mode(["raw:///path"]) is False
 
     def test_help_flags_not_legacy(self):
         """Test that help flags are not legacy mode."""

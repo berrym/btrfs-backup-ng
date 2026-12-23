@@ -60,12 +60,16 @@ ssh_sudo = true
 `snapshot_prefix` is required there: no name is made from a URL. `run`,
 `snapshot`, `transfer`, `prune`, `estimate --volume`, `list` and `status` work
 on such a volume over ssh: the snapshot is taken on its host, sent from there
-and pruned there. Its targets are a local btrfs directory, `raw://` and
-`raw+ssh://`; a target that is `ssh://` is refused for it by name, the other
-targets are served, and the command exits non-zero. `run --dry-run` and
-`transfer --dry-run` show that refusal and exit 0; a dry run opens no
-connection. `migrate-history` and `restore --in-place` work on this machine's
-filesystem and refuse the volume by name.
+and pruned there. Its targets are a local btrfs directory, `raw://`,
+`raw+ssh://` and `ssh://`. To an `ssh://` target the stream goes from the
+volume's host to the target's through this machine, which passes it on and
+stores nothing; with `compress` it is compressed on the volume's host and
+decompressed on the target's. Both hosts must run `sudo btrfs` without a
+password, and the compressor must be installed on the volume's host: a target
+for which that does not hold is refused by name before a snapshot is taken,
+the other targets are served, and the command exits non-zero. A dry run opens
+no connection and does not ask. `migrate-history` and `restore --in-place`
+work on this machine's filesystem and refuse the volume by name.
 
 The snapshot directory on that host is created only below the volume, or below
 an absolute `snapshot_dir` that exists, by the account that connects. The pins
@@ -1362,7 +1366,21 @@ btrfs-backup-ng /home ssh://backup@server:/backups/home
 
 # With options
 btrfs-backup-ng --ssh-sudo --num-snapshots 10 /home ssh://user@host:/backup
+
+# A subvolume on another host (the source comes first)
+btrfs-backup-ng ssh://backup@web/srv/data /mnt/backup/web --ssh-sudo -p web-
 ```
+
+The source may be a subvolume on another host, written `ssh://[user@]host/path`.
+It is the backup a `[[volumes]]` entry with that `path` describes, held to the
+same rules ([A volume on another host](../README.md#a-volume-on-another-host)):
+the snapshot is taken on that host, in `.snapshots` below the subvolume, in a
+relative `-f` folder below it, or in a directory named after the subvolume
+inside an absolute `-f` folder, which must exist there. `--snapshot-prefix`
+must be given, since the default is this machine's hostname. The source has to
+be the first argument. The form scp takes, `user@host:/path`, is not such a
+source: it is read as a path on this machine, and the refusal says how to write
+it.
 
 Until this release `-f/--snapshot-folder` had no effect on placement: every legacy-mode snapshot went to `<source>/.snapshots`. That is now the default, so a run that never passed `-f` sees no change. A run that did pass `-f`, and whose chain is therefore in `<source>/.snapshots` while the named folder is empty, is refused rather than started as a new chain (which would make the next transfer a full send). The refusal lists the remedies: move the chain into the folder (`mv <source>/.snapshots/<prefix>* <folder>/`, same filesystem), pass `-f <source>/.snapshots` to keep it where it is, or add `--accept-full-send` once.
 

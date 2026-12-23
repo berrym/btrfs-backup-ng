@@ -952,9 +952,14 @@ class Doctor:
             compression_methods.add(getattr(self.config.global_config, "compress"))
 
         for volume in self.config.get_enabled_volumes():
+            relayed = {t.path for t in remote_source.relayed_targets(volume)}
             for target in volume.targets:
                 if hasattr(target, "compress") and target.compress:
-                    compression_methods.add(target.compress)
+                    # A stream that goes from one host to another is
+                    # compressed on the first and decompressed on the second:
+                    # this machine needs no program for it.
+                    if target.path not in relayed:
+                        compression_methods.add(target.compress)
                     if target.compress != "none":
                         try:
                             target_scheme = parse_target(target.path)
@@ -1291,7 +1296,7 @@ class Doctor:
     def _remote_volume_findings(self, volume: Any) -> list[DiagnosticFinding]:
         """Whether a volume on another host could be backed up: what `run`
         would refuse it for, asked of its host without changing anything
-        there, and the targets it has that are not served."""
+        there, and the targets on another host it would refuse."""
 
         def finding(severity: DiagnosticSeverity, message: str) -> DiagnosticFinding:
             return DiagnosticFinding(
@@ -1302,15 +1307,31 @@ class Doctor:
                 details={"path": volume.path},
             )
 
-        problems = list(remote_source.unserved_targets(volume))
+        problems: list[str] = []
         try:
             endpoint, _present = self._remote_source(volume)
             problems += remote_source.readiness(endpoint, volume)
+            problems += self._relay_problems(endpoint, volume).values()
         except Exception as e:  # noqa: BLE001 - reported as a finding
             problems.append(f"Volume {volume.path} could not be examined: {e}")
         if not problems:
             return [finding(DiagnosticSeverity.OK, f"Volume path valid: {volume.path}")]
         return [finding(DiagnosticSeverity.ERROR, problem) for problem in problems]
+
+    @staticmethod
+    def _relay_problems(endpoint: Any, volume: Any) -> dict[str, str]:
+        """What `run` would refuse the volume's targets on another host for."""
+        from ..cli.common import thread_ssh_target_config
+        from ..endpoint import choose_endpoint
+
+        def opened(target: Any) -> Any:
+            kwargs: dict[str, Any] = {"snap_prefix": volume.snapshot_prefix}
+            thread_ssh_target_config(kwargs, target)
+            return choose_endpoint(target.path, kwargs, source=False)
+
+        return remote_source.relay_problems(
+            endpoint, volume, lambda target: getattr(target, "compress", None), opened
+        )
 
     def _remote_source_lock_findings(self, volume: Any) -> list[DiagnosticFinding]:
         """The lock store beside a remote volume's snapshots: the pins its

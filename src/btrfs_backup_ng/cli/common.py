@@ -672,8 +672,6 @@ def dry_run_snapshot_dir_problems(volume, what: str) -> list[str]:
     """What a dry run says would refuse this volume's source.
 
     A volume on another host is not examined: a dry run opens no connection.
-    Which of its targets are not served is known without one, and is said
-    beside the targets (``core.remote_source.unserved_targets``).
     """
     if remote_source.is_remote(volume):
         return []
@@ -718,20 +716,28 @@ def open_remote_source(
     return source_endpoint, remote_source.has_snapshot_dir(source_endpoint, volume)
 
 
-def refuse_remote_to_remote(volume, target) -> None:
-    """Refuse a target on another host for a volume on another host.
+def relay_refusals(
+    volume, source_endpoint, endpoint_kwargs: dict, compress_override=None
+) -> dict[str, str]:
+    """Why each ``ssh://`` target of a volume on another host would be
+    refused, by its path (``core.remote_source.relay_problems``). Empty for
+    a volume on this machine. Asked before a snapshot is taken: a target
+    found here is refused by name and the others are served."""
+    from .. import endpoint
 
-    The stream of such a pair has to pass through this machine from one ssh
-    connection into another, which is not built yet. A local btrfs target,
-    ``raw://`` and ``raw+ssh://`` are served. Raised per target, so the
-    volume's other targets are still served.
-    """
-    from ..core.target import TargetKind
+    def opened(target):
+        kwargs = dict(endpoint_kwargs)
+        thread_ssh_target_config(kwargs, target)
+        # Asked a question, and nothing is written there to ask it.
+        kwargs["read_only"] = True
+        return endpoint.choose_endpoint(target.path, kwargs, source=False)
 
-    if not remote_source.is_remote(volume):
-        return
-    if parse_target(target.path).kind is TargetKind.SSH:
-        raise __util__.AbortError(remote_source.target_refusal(volume, target.path))
+    return remote_source.relay_problems(
+        source_endpoint,
+        volume,
+        lambda target: compress_override or getattr(target, "compress", None),
+        opened,
+    )
 
 
 def snapper_destination_options(

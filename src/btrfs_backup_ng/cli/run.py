@@ -56,7 +56,7 @@ from .common import (
     btrfs_debug_enabled,
     dry_run_snapshot_dir_problems,
     local_volume_path,
-    refuse_remote_to_remote,
+    relay_refusals,
     open_remote_source,
     create_snapshot_dir,
 )
@@ -475,8 +475,6 @@ def _dry_run(config: Config) -> int:
                         "       Retention: WOULD FAIL -- policy keeps only the latest "
                         "backup (run `prune --force` to prune it deliberately)"
                     )
-            for problem in remote_source.unserved_targets(volume):
-                print(f"    WOULD BE REFUSED -- {problem}")
         else:
             print("  Targets: (none)")
         print("")
@@ -543,23 +541,32 @@ def _backup_volume(
         "timestamp_format": get_timestamp_format(config),
     }
 
+    # What a target on another host is refused for, where the volume is on
+    # another host too; empty for a volume on this machine.
+    relay_refused: dict[str, str] = {}
+
     # Prepare source endpoint
     try:
         if remote_source.is_remote(volume):
-            # With no target that is served, a snapshot would be taken on
-            # every run for nothing to receive, and none ever pruned.
-            unserved = remote_source.unserved_targets(volume)
-            if unserved and len(unserved) == len(volume.targets):
-                raise __util__.AbortError(
-                    f"{unserved[0]} None of the targets of {volume.path} is "
-                    "served, so no snapshot of it was taken."
-                )
             # A volume on another host: everything is asked of that host,
             # and the same rule holds there, the volume and an absolute
             # snapshot_dir must exist and only what lies below is created.
             source_endpoint, _present = open_remote_source(
-                volume, endpoint_kwargs, create=True
+                volume, endpoint_kwargs, write=True
             )
+            # Asked before anything is created. With no target that can be
+            # served, a snapshot would be taken on every run for nothing to
+            # receive, and none ever pruned.
+            relay_refused = relay_refusals(
+                volume, source_endpoint, endpoint_kwargs, compress_override
+            )
+            if relay_refused and all(t.path in relay_refused for t in volume.targets):
+                raise __util__.AbortError(
+                    f"{next(iter(relay_refused.values()))} None of the targets "
+                    f"of {volume.path} can be served, so no snapshot of it was "
+                    "taken."
+                )
+            remote_source.ensure_snapshot_dir(source_endpoint, volume)
         else:
             source_path = local_volume_path(volume, "`run`")
 
@@ -637,7 +644,8 @@ def _backup_volume(
             # entirely -- an unmounted USB raw target with require_mount = true
             # was written to the root filesystem and reported as a success.
             assert_target_mounted(target.path, target.require_mount)
-            refuse_remote_to_remote(volume, target)
+            if target.path in relay_refused:
+                raise __util__.AbortError(relay_refused[target.path])
 
             dest_kwargs = dict(endpoint_kwargs)
             thread_ssh_target_config(dest_kwargs, target)
