@@ -16,6 +16,11 @@ from filelock import FileLock
 
 from btrfs_backup_ng import __util__, lifecycle
 from btrfs_backup_ng.__logger__ import logger
+from btrfs_backup_ng.core.compressed_send import (
+    COMPRESSED_DATA_FLAG,
+    BtrfsHost,
+    local_host,
+)
 from btrfs_backup_ng.core.estimate import SizeEstimate
 from btrfs_backup_ng.core.space import SpaceInfo
 from btrfs_backup_ng.core.space import get_space_info as _get_space_info
@@ -200,6 +205,7 @@ class Endpoint:
         self.config["convert_rw"] = config.get("convert_rw", False)
         self.config["subvolume_sync"] = config.get("subvolume_sync", False)
         self.config["btrfs_debug"] = config.get("btrfs_debug", False)
+        self.config["compressed_data"] = bool(config.get("compressed_data", False))
         # fs_checks can be: "strict", "auto", "skip", True (=strict), False (=skip)
         fs_checks = config.get("fs_checks", "auto")
         if fs_checks is True:
@@ -245,6 +251,28 @@ class Endpoint:
         config.
         """
         return ["-vv"] if self.config.get("btrfs_debug") else []
+
+    @property
+    def send_flags(self) -> list[str]:
+        """Flags only ``btrfs send`` gets, unlike ``btrfs_flags``.
+
+        ``["--compressed-data"]`` when ``config["compressed_data"]`` is on:
+        compressed extents cross the wire as stored, in send stream v2. Never
+        on ``btrfs receive``, which has no such option, nor on a ``--no-data``
+        measurement. They are the flags of the snapshot's own endpoint on every
+        route, an ssh:// target's own pipeline included. What stream v2 needs
+        of each side is asked before a transfer starts
+        (``core.operations._require_stream_v2_support``).
+        """
+        return [COMPRESSED_DATA_FLAG] if self.config.get("compressed_data") else []
+
+    def stream_v2_host(self) -> Optional[BtrfsHost]:
+        """The machine this endpoint runs ``btrfs send`` and ``btrfs receive``
+        on, as send stream v2 needs it described: this one, read once per
+        process. The ssh endpoint answers for its host; a raw store, which runs
+        no btrfs, answers None.
+        """
+        return local_host()
 
     def _normalize_path(self, val: Any) -> Any:
         if val is None:
@@ -1956,6 +1984,10 @@ class Endpoint:
         cmd = [("btrfs", False), ("send", False)]
         # Add btrfs flags
         for flag in self.btrfs_flags:
+            cmd.append((flag, False))
+        # Send-only flags, ahead of -p and the paths: btrfs send takes its
+        # options before the subvolume. Not a path, so it is never normalized.
+        for flag in self.send_flags:
             cmd.append((flag, False))
 
         log_level = logging.getLogger().getEffectiveLevel()

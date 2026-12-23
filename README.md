@@ -334,6 +334,14 @@ verbose = false                        # Console shows debug output (same as -v)
 btrfs_debug = false                    # Run btrfs send/receive with -vv and log every
                                        # line they print (one per file operation);
                                        # implies debug logging. Also --btrfs-debug
+compressed_data = false                # Send on-disk compressed extents as stored;
+                                       # implies stream v2: btrfs-progs 6.0+ on the
+                                       # sender and every receiver, Linux 6.0+ on
+                                       # the sending host; checked before a transfer
+                                       # and by `doctor`. Global only, independent
+                                       # of a target's `compress`. Config commands:
+                                       # also --compressed-data; legacy: flag only,
+                                       # after the paths
 transfer_timeout = 0                   # Wall-clock limit per transfer, in seconds.
                                        # 0 = unlimited (the default): a transfer that is
                                        # moving data is succeeding, and any fixed value is
@@ -728,6 +736,20 @@ skip_remote_lock = false               # Proceed even when a lock cannot be RECO
 ### Raw Target Configuration
 
 Raw targets write btrfs send streams directly to files instead of using `btrfs receive`. This enables backups to non-btrfs filesystems (NFS, SMB, cloud storage) with optional compression and encryption.
+
+`[global] compressed_data` and a target's `compress` do different things: the former keeps
+btrfs-compressed extents encoded in a v2 send stream, while the latter applies an external
+compressor to the whole stream. They can be combined, but `compress` then spends CPU on
+already compressed extents while still compressing metadata and uncompressed extents. For data
+compressed on disk, `compressed_data` alone is often enough. A raw file written with this option
+contains a v2 stream and needs btrfs-progs 6.0 or newer to restore.
+
+Before anything is sent, both sides are asked for these versions, over ssh where they are remote:
+a side that cannot do it is named with its version and the run is refused. A receiver on a kernel
+older than 6.0 is warned about once instead, not refused: it decompresses the data instead of
+writing it as stored. `doctor` asks the same of this host and of every ssh:// target. Size
+estimates, the space check and progress are measured on the uncompressed data, so with this
+option they overstate the stream and progress can end short of 100%.
 
 ```toml
 [[volumes.targets]]

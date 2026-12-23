@@ -28,8 +28,10 @@ from .common import (
     apply_config_verbosity,
     apply_configured_verbosity,
     btrfs_debug_enabled,
+    compressed_data_enabled,
     get_fs_checks_mode,
     get_log_level,
+    load_configured,
     resolve_timestamp_format,
     should_show_progress,
 )
@@ -590,6 +592,22 @@ def _configured_target_options(args: argparse.Namespace, source: str) -> dict:
     return {}
 
 
+def _configured_compressed_data(args: argparse.Namespace) -> bool:
+    """``compressed_data`` for the location's endpoint: the flag, else the
+    configuration's ``[global]`` key.
+
+    The flag answers without a lookup. Otherwise the configuration is read
+    again, as this module's other lookups read it (``_configured_target_options``,
+    ``resolve_timestamp_format``), and quietly: ``execute_restore`` has already
+    said whether it could be read.
+    """
+    if getattr(args, "compressed_data", False):
+        return True
+    return compressed_data_enabled(
+        None, load_configured(getattr(args, "config", None), quiet=True)
+    )
+
+
 def _prepare_backup_endpoint(args: argparse.Namespace, source: str):
     """Prepare the backup endpoint for restore.
 
@@ -611,6 +629,8 @@ def _prepare_backup_endpoint(args: argparse.Namespace, source: str):
         "convert_rw": False,
         "subvolume_sync": False,
         "btrfs_debug": btrfs_debug_enabled(args),
+        # The backup location is the SOURCE of a restore, so its endpoint sends.
+        "compressed_data": _configured_compressed_data(args),
         "fs_checks": get_fs_checks_mode(args),
         "timestamp_format": resolve_timestamp_format(
             getattr(args, "timestamp_format", None),

@@ -54,6 +54,7 @@ from .common import (
     thread_raw_encryption,
     thread_ssh_target_config,
     btrfs_debug_enabled,
+    compressed_data_enabled,
     dry_run_snapshot_dir_problems,
     local_volume_path,
     refuse_remote_to_remote,
@@ -323,6 +324,7 @@ def _run_configured_backups(args: argparse.Namespace, config: Config) -> int:
                     space_options,
                     newest_only,
                     btrfs_debug_enabled(args, config),
+                    compressed_data=compressed_data_enabled(args, config),
                 ): volume
                 for volume in enabled_volumes
             }
@@ -358,6 +360,7 @@ def _run_configured_backups(args: argparse.Namespace, config: Config) -> int:
                     space_options,
                     newest_only,
                     btrfs_debug_enabled(args, config),
+                    compressed_data=compressed_data_enabled(args, config),
                 )
                 results.append((volume.path, success))
                 transfer_stats["completed"] += vol_stats.get("completed", 0)
@@ -494,6 +497,8 @@ def _backup_volume(
     space_options: dict[str, Any] | None = None,
     newest_only: bool = False,
     btrfs_debug: bool = False,
+    *,
+    compressed_data: bool = False,
 ) -> tuple[bool, dict[str, int], list[str]]:
     """Execute backup for a single volume.
 
@@ -531,6 +536,7 @@ def _backup_volume(
             rate_limit_override,
             show_progress,
             space_options,
+            compressed_data=compressed_data,
         )
 
     # Build endpoint kwargs
@@ -539,6 +545,9 @@ def _backup_volume(
         "convert_rw": False,
         "subvolume_sync": False,
         "btrfs_debug": btrfs_debug,
+        # The source's: its send flags are used on every route, an ssh://
+        # target's own pipeline included (endpoint.ssh._source_send_flags).
+        "compressed_data": compressed_data,
         "fs_checks": "auto",
         "timestamp_format": get_timestamp_format(config),
     }
@@ -910,6 +919,8 @@ def _backup_snapper_volume(
     rate_limit_override: str | None = None,
     show_progress: bool = False,
     space_options: dict[str, Any] | None = None,
+    *,
+    compressed_data: bool = False,
 ) -> tuple[bool, dict[str, int], list[str]]:
     """Execute backup for a snapper-sourced volume.
 
@@ -1034,7 +1045,7 @@ def _backup_snapper_volume(
             # with the options every command opens a snapper destination with,
             # so `prune` later sees exactly the backups this run wrote.
             snapper_endpoint_config = snapper_destination_options(
-                config, target, compress_override
+                config, target, compress_override, compressed_data=compressed_data
             )
             destination_endpoint = endpoint.choose_endpoint(
                 target.path, snapper_endpoint_config

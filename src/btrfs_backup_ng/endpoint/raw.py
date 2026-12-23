@@ -23,15 +23,20 @@ import shutil
 import socket
 import subprocess
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional, TypedDict
+from typing import Any, Optional, TypedDict, cast
 
 from btrfs_backup_ng import __util__
 from btrfs_backup_ng.__logger__ import logger
+from btrfs_backup_ng.lifecycle import stop_processes
 from btrfs_backup_ng.lifecycle import scoped as in_process_scope
 from btrfs_backup_ng.lifecycle import track as track_child
+from btrfs_backup_ng.core.compressed_send import (
+    STREAM_HEADER_SIZE,
+    stream_header_is_v2,
+)
 from btrfs_backup_ng.core.transfer import (
     popen_pipeline_pipefail as _popen_pipeline_pipefail,
     tail_stderr,
@@ -764,7 +769,9 @@ class RawEndpoint(Endpoint):
         for candidate in candidates:
             # A listing entry without a name is skipped, not fatal: this method
             # promises never to raise, and three callers rely on that.
-            candidate_name = getattr(candidate, "get_name", None)
+            candidate_name = cast(
+                "Callable[[], str] | None", getattr(candidate, "get_name", None)
+            )
             if not callable(candidate_name):
                 continue
             try:
@@ -774,7 +781,9 @@ class RawEndpoint(Endpoint):
 
         found: dict[str, Any] = {}
         for snapshot in snapshots:
-            get_name = getattr(snapshot, "get_name", None)
+            get_name = cast(
+                "Callable[[], str] | None", getattr(snapshot, "get_name", None)
+            )
             if not callable(get_name):
                 continue
             try:
@@ -1695,8 +1704,49 @@ class RawEndpoint(Endpoint):
             Popen object with stdout containing the decompressed/decrypted stream
         """
         self.preflight_send(snapshot)
+        return self._open_stored_stream(snapshot)
+
+    def _open_stored_stream(self, snapshot: Any) -> subprocess.Popen[bytes]:
+        """The stored stream as ``btrfs receive`` will read it: decoded, on stdout."""
         pipeline = self._build_restore_pipeline(snapshot)
         return self._execute_restore_pipeline(pipeline, snapshot.stream_path)
+
+    def stream_v2_host(self) -> None:
+        """None: a raw store runs no ``btrfs``. It takes a stream as a file, so
+        nothing receives it now, and gives it back as a file
+        (``stored_stream_is_v2`` says what that file holds)."""
+        return None
+
+    def stored_stream_is_v2(self, snapshot: Any) -> bool:
+        """Whether the stored stream is send stream v2, read from its header
+        once the restore pipeline has decoded it.
+
+        A stream written with ``compressed_data`` on is v2 whatever the
+        restore's own configuration says, and receiving v2 takes btrfs-progs
+        6.0+ (``core.operations._require_stream_v2_support``). False wherever it
+        cannot be read: whatever stopped that is raised again by ``send``. The
+        decoding pipeline is stopped once the header is read: a decoder or an
+        ssh connection that outlives its reader would hold on until the run
+        ends.
+        """
+        try:
+            proc = self._open_stored_stream(snapshot)
+        except (OSError, __util__.AbortError) as e:
+            logger.debug(
+                "Could not open the stored stream of %s to read its header: %s",
+                getattr(snapshot, "name", snapshot),
+                e,
+            )
+            return False
+        try:
+            header = (
+                proc.stdout.read(STREAM_HEADER_SIZE) if proc.stdout is not None else b""
+            )
+        finally:
+            stop_processes([proc])
+            if proc.stdout is not None:
+                proc.stdout.close()
+        return stream_header_is_v2(header)
 
     def preflight_send(self, snapshot: Any) -> None:
         """Every read-side check ``send`` makes, without starting the transfer.
@@ -3496,12 +3546,7 @@ class SSHRawEndpoint(RawEndpoint):
         # refused up front rather than decoded into a corrupt subvolume.
         self._verify_stream_integrity(snapshot)
 
-    def send(
-        self,
-        snapshot: Any,
-        parent: Any | None = None,
-        clones: list[Any] | None = None,
-    ) -> subprocess.Popen[bytes]:
+    def _open_stored_stream(self, snapshot: Any) -> subprocess.Popen[bytes]:
         """Read a raw stream back from the REMOTE host for restore.
 
         The base RawEndpoint.send() opens a local file; for raw+ssh the stream
@@ -3510,7 +3555,6 @@ class SSHRawEndpoint(RawEndpoint):
         gpg key / openssl passphrase stay on the restore host; secrets are never
         sent to the (untrusted) remote.
         """
-        self.preflight_send(snapshot)
         remote = str(snapshot.stream_path)
         pipeline = self._build_restore_pipeline(snapshot)
 
@@ -3538,6 +3582,15 @@ class SSHRawEndpoint(RawEndpoint):
         )
         tail_stderr(proc)
         return proc
+
+    def send(
+        self,
+        snapshot: Any,
+        parent: Any | None = None,
+        clones: list[Any] | None = None,
+    ) -> subprocess.Popen[bytes]:
+        self.preflight_send(snapshot)
+        return self._open_stored_stream(snapshot)
 
     def list_snapshots(self, flush_cache: bool = False) -> list[RawSnapshot]:
         """List raw snapshots on the remote host.

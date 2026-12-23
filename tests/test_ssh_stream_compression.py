@@ -365,6 +365,9 @@ class TestTheEndpointIsHandedTheMethodBeforeItIsZeroed:
         # the endpoint (it used to create it); this fixture's subject is the
         # compress hand-off, so the environment probe is stubbed to "exists".
         ep._require_remote_destination = lambda path: True
+        # Nor is the remote asked which btrfs-progs it runs: the stream v2
+        # check has tests of its own (test_stream_v2_is_checked_before_a_byte_moves).
+        ep.stream_v2_host = lambda: None
         return ep
 
     def test_the_ssh_endpoint_receives_the_requested_method(self):

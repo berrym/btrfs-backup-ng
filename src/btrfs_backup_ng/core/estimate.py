@@ -532,7 +532,9 @@ def estimate_transfer(
             if parent_path.exists():
                 parent_name = last_snapshot.get_name()
                 incr_size, incr_method = estimate_incremental_size(
-                    snap_path, parent_path, use_sudo
+                    source_endpoint.config["path"] / name,
+                    parent_path,
+                    use_sudo,
                 )
                 if incr_size is not None:
                     incremental_size = incr_size

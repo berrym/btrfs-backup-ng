@@ -36,8 +36,13 @@ exists to prevent. There are currently no such cells.
 from __future__ import annotations
 
 import hashlib
+import json
+import re
+import shutil
 from pathlib import Path
 import shlex
+import struct
+import subprocess
 
 import pytest
 
@@ -1026,3 +1031,372 @@ class TestSnapperSource:
         r3 = rig.cli("run", config=cfg2)
         assert r3.returncode == 0, (r3.stdout + r3.stderr)[-3000:]
         assert slots(by_run) == slots(pruned) == [numbers[0], numbers[-1]]
+
+
+# --------------------------------------------------------------------------- #
+# compressed_data: what stream v2 needs of each side
+# --------------------------------------------------------------------------- #
+def _first_version(text: str) -> tuple[int, ...] | None:
+    """The first dotted number in what ``btrfs --version`` or ``uname -r``
+    printed, read here: what a cell skips on is not left to the code under test."""
+    match = re.search(r"\d+(?:\.\d+)*", text)
+    return tuple(int(part) for part in match.group().split(".")) if match else None
+
+
+def _at_least(version: tuple[int, ...] | None, minimum: tuple[int, ...]) -> bool:
+    if version is None:
+        return False
+    padded = version + (0,) * max(0, len(minimum) - len(version))
+    return padded[: len(minimum)] >= minimum
+
+
+def _shown(version: tuple[int, ...] | None) -> str:
+    return (
+        ".".join(str(part) for part in version) if version else "an unreadable version"
+    )
+
+
+def _dump_entries(text: str) -> list[tuple[str, str, dict[str, str]]]:
+    """(command, path, fields) of every data command `btrfs receive --dump`
+    listed, in the form ``write <path> offset=.. len=..`` or
+    ``encoded_write <path> ... compression=N``, commas or none."""
+    entries = []
+    for line in text.splitlines():
+        words = line.replace(",", " ").split()
+        if len(words) >= 3 and words[0] in ("write", "encoded_write"):
+            fields = dict(word.split("=", 1) for word in words[2:] if "=" in word)
+            entries.append((words[0], words[1], fields))
+    return entries
+
+
+class TestCompressedData:
+    """``compressed_data`` end to end, and refused where a side cannot do it.
+
+    btrfs-send(8): stream v2 requires btrfs-progs 6.0+ on the sender and on
+    the receiver, and Linux 6.0+ on the sender. Each cell asks the machines it
+    depends on first and skips where its premise does not hold.
+    """
+
+    @staticmethod
+    def _local_versions() -> tuple[tuple[int, ...] | None, str]:
+        """This host's btrfs-progs and kernel release as `btrfs` and `uname`
+        state them, the former required to agree with the product's reader."""
+        from btrfs_backup_ng.core.compressed_send import local_btrfs_progs_version
+
+        said = sh(["btrfs", "--version"], check=True).stdout
+        progs = _first_version(said)
+        assert progs is not None and progs == local_btrfs_progs_version(), said
+        return progs, sh(["uname", "-r"], check=True).stdout.strip()
+
+    def _remote_versions(self) -> tuple[tuple[int, ...] | None, str, str]:
+        """The remote's btrfs-progs, kernel release and spec, each asked for on
+        its own; both must have answered."""
+        from .conftest import REMOTE_SPEC, remote_sh
+
+        progs = remote_sh("btrfs --version")
+        kernel = remote_sh("uname -r")
+        assert progs.returncode == 0, progs.stderr
+        assert kernel.returncode == 0, kernel.stderr
+        return _first_version(progs.stdout), kernel.stdout.strip(), REMOTE_SPEC
+
+    @staticmethod
+    def _can_send(progs: tuple[int, ...] | None, kernel: str) -> bool:
+        from btrfs_backup_ng.core.compressed_send import MIN_BTRFS_PROGS, MIN_KERNEL
+
+        return _at_least(progs, MIN_BTRFS_PROGS) and _at_least(
+            _first_version(kernel), MIN_KERNEL
+        )
+
+    @staticmethod
+    def _remote_subvolumes(dest: str) -> list[str]:
+        """The subvolumes directly under ``dest``, on the remote.
+
+        A btrfs subvolume's root inode is 256. `btrfs subvolume list`, which
+        the rig's own listing uses, enumerates the whole filesystem, so on a
+        remote that holds sibling cells' snapshots it says "something is
+        there" for any directory at all.
+        """
+        from .conftest import remote_sh
+
+        r = remote_sh(
+            f"find '{dest}' -mindepth 1 -maxdepth 1 -type d -exec stat -c '%i %n' {{}} +"
+        )
+        assert r.returncode == 0, r.stderr
+        return sorted(
+            line.split(" ", 1)[1].rsplit("/", 1)[-1]
+            for line in r.stdout.splitlines()
+            if line.startswith("256 ")
+        )
+
+    @staticmethod
+    def _compressed_config(rig, path: Path, target_line: str, prefix: str) -> Path:
+        cfg = rig.write_config(path, f"{target_line}\nssh_sudo = true", prefix=prefix)
+        cfg.write_text(
+            cfg.read_text().replace(
+                "[global]\n", "[global]\ncompressed_data = true\n", 1
+            )
+        )
+        return cfg
+
+    def _ssh_location(self, rig, name: str) -> str:
+        """An ssh:// target in a directory of this cell's own: the rig's shared
+        `btrfs` directory holds every sibling cell's snapshots."""
+        from .conftest import REMOTE_SPEC, remote_sh
+
+        made = remote_sh(f"mkdir -p '{rig.remote_base}/{name}'")
+        assert made.returncode == 0, made.stderr
+        return f"ssh://{REMOTE_SPEC}:{rig.remote_base}/{name}"
+
+    @staticmethod
+    def _doctor_says(rig, cfg: Path) -> dict[str, list[str]]:
+        """What ``doctor`` says of stream v2 for ``cfg``, by severity: it asks
+        every side before any backup runs."""
+        r = rig.cli("doctor", "--json", "--check", "config", config=cfg)
+        report = json.loads(r.stdout[r.stdout.index("{") :])
+        said: dict[str, list[str]] = {}
+        for finding in report["findings"]:
+            if finding["check"] == "stream_v2_support":
+                said.setdefault(finding["severity"], []).append(finding["message"])
+        return said
+
+    @requires_remote
+    def test_backup_and_restore_over_ssh(self, rig):
+        """Where both sides can do stream v2, the whole lifecycle works with it
+        on, and both directions carry the data compressed.
+
+        The backup sends from here; the restore, given ``--compressed-data``
+        before the subcommand as an operator would, sends from the remote, so
+        both machines need what a sender needs. A file stored compressed at the
+        source has to come back in compressed extents on a filesystem mounted
+        without any compression of its own: only encoded writes, end to end,
+        put it there. That needs the remote's kernel to have written it as
+        sent (Linux 6.0+); a receiver below that decompresses, which is
+        allowed, and the last check is then not made."""
+        from btrfs_backup_ng.core.compressed_send import (
+            ENCODED_WRITE_KERNEL,
+            MIN_BTRFS_PROGS,
+            MIN_KERNEL,
+        )
+
+        from .conftest import _restored_roots
+
+        local_progs, local_kernel = self._local_versions()
+        remote_progs, remote_kernel, spec = self._remote_versions()
+        if not (
+            self._can_send(local_progs, local_kernel)
+            and self._can_send(remote_progs, remote_kernel)
+        ):
+            pytest.skip(
+                "stream v2 both ways needs btrfs-progs "
+                f"{_shown(MIN_BTRFS_PROGS)}+ and Linux {_shown(MIN_KERNEL)}+ on "
+                f"both sides; here btrfs-progs {_shown(local_progs)} / Linux "
+                f"{local_kernel}, and btrfs-progs {_shown(remote_progs)} / Linux "
+                f"{remote_kernel} on {spec}"
+            )
+        if shutil.which("filefrag") is None:
+            pytest.skip("filefrag is not installed")
+        loc = self._ssh_location(rig, "btrfs-cd")
+        dest = f"{rig.remote_base}/btrfs-cd"
+        cfg = self._compressed_config(
+            rig, rig.root / "cfg-cd-ssh.toml", f'path = "{loc}"', "t3cds-"
+        )
+        doctor = self._doctor_says(rig, cfg)
+        assert "error" not in doctor, doctor
+        assert any(
+            message.startswith(f"{spec} can receive stream v2")
+            for message in doctor.get("ok", [])
+        ), doctor
+        proof = rig.source_volume / "compressible-ssh.bin"
+        proof.touch()
+        try:
+            sh(["chattr", "+c", str(proof)], check=True)
+            line = b"compressed both ways over ssh\n"
+            proof.write_bytes(line * (4 * 1024 * 1024 // len(line)))
+            expected = hashlib.sha256(proof.read_bytes()).hexdigest()
+
+            result = lifecycle(
+                rig,
+                cfg,
+                location=loc,
+                prefix="t3cds-",
+                extra_args=("--ssh-sudo",),
+                root_args=("--compressed-data",),
+            )
+        finally:
+            proof.unlink(missing_ok=True)
+
+        assert result["backup_rc"] == 0, result["backup_out"]
+        landed = self._remote_subvolumes(dest)
+        assert any(name.startswith("t3cds-") for name in landed), landed
+        copies = [
+            root / proof.name
+            for root in _restored_roots(result["restore_dest"])
+            if (root / proof.name).is_file()
+        ]
+        assert copies, result["restore_out"]
+        for copy in copies:
+            assert hashlib.sha256(copy.read_bytes()).hexdigest() == expected, copy
+        if not _at_least(_first_version(remote_kernel), ENCODED_WRITE_KERNEL):
+            return
+        for copy in copies:
+            extents = sh(["filefrag", "-v", str(copy)], check=True).stdout
+            assert "encoded" in extents, (
+                f"{copy} came back uncompressed: a leg sent without "
+                f"--compressed-data, or received without encoded writes\n{extents}"
+            )
+
+    def test_compressed_extents_are_sent_as_stored(self, rig):
+        """What actually goes into the stream with ``compressed_data`` on.
+
+        A raw target is where the stream can be looked at: the tool writes it
+        to a file. With the option the file is send stream v2 and the extents
+        that are compressed on the filesystem travel as ``encoded_write``,
+        compressed; without it the very same data is send stream v1 and plain
+        ``write``, uncompressed -- which is what makes the two differ in size
+        by more than the metadata. `btrfs receive --dump` lists a stream's
+        commands without applying them.
+        """
+        from btrfs_backup_ng.core.compressed_send import MIN_BTRFS_PROGS, MIN_KERNEL
+
+        local_progs, local_kernel = self._local_versions()
+        if not self._can_send(local_progs, local_kernel):
+            pytest.skip(
+                "sending compressed data needs btrfs-progs "
+                f"{_shown(MIN_BTRFS_PROGS)}+ and Linux {_shown(MIN_KERNEL)}+ here; "
+                f"this host has btrfs-progs {_shown(local_progs)} / "
+                f"Linux {local_kernel}"
+            )
+        # 16 MiB of text
+        # that compresses well, written COMPRESSED: the file's
+        # compression attribute is set before a byte is written to it.
+        proof = rig.source_volume / "compressible.bin"
+        proof.touch()
+        sh(["chattr", "+c", str(proof)], check=True)
+        line = b"compressed data stays compressed on the wire\n"
+        proof.write_bytes(line * (16 * 1024 * 1024 // len(line)))
+        data_bytes = proof.stat().st_size
+
+        def backup(prefix: str, *, compressed: bool) -> Path:
+            """One full backup into a raw store of its own; returns the stream."""
+            store = rig.root / f"raw-{prefix.rstrip('-')}"
+            store.mkdir(parents=True, exist_ok=True)
+            target_line = f'path = "raw://{store}"'
+            if compressed:
+                cfg = self._compressed_config(
+                    rig, rig.root / f"cfg-{prefix}cd.toml", target_line, prefix
+                )
+            else:
+                cfg = rig.write_config(
+                    rig.root / f"cfg-{prefix}cd.toml", target_line, prefix=prefix
+                )
+            r = rig.cli("run", config=cfg)
+            assert r.returncode == 0, r.stdout + r.stderr
+            # The rig's listing includes the .meta sidecar; the stream is the one.
+            streams = [n for n in rig.local_raw_streams(store) if n.endswith(".btrfs")]
+            assert len(streams) == 1, streams
+            return store / streams[0]
+
+        def stream_version(stream: Path) -> int:
+            """The header's version: 13 bytes of magic, then a le32."""
+            with stream.open("rb") as f:
+                head = f.read(17)
+            assert head.startswith(b"btrfs-stream\0"), head
+            return struct.unpack("<I", head[13:17])[0]
+
+        def data_commands(stream: Path) -> list[tuple[str, str, dict[str, str]]]:
+            with stream.open("rb") as f:
+                r = subprocess.run(
+                    ["btrfs", "receive", "--dump"],
+                    stdin=f,
+                    capture_output=True,
+                    text=True,
+                )
+            assert r.returncode == 0, r.stderr
+            # In the stream the file sits under the snapshot's own name.
+            found = [
+                entry
+                for entry in _dump_entries(r.stdout)
+                if entry[1].endswith("/compressible.bin")
+            ]
+            assert found, r.stdout[:2000]
+            return found
+
+        plain = backup("t3cdw-", compressed=False)
+        stored = backup("t3cdx-", compressed=True)
+
+        assert stream_version(plain) == 1
+        assert stream_version(stored) == 2
+        writes = data_commands(plain)
+        encodes = data_commands(stored)
+        assert {command for command, _path, _fields in writes} == {"write"}, writes[:3]
+        assert {command for command, _path, _fields in encodes} == {"encoded_write"}, (
+            encodes[:3]
+        )
+        compressions = [
+            fields.get("compression") for _command, _path, fields in encodes
+        ]
+        assert all(value is not None and int(value) > 0 for value in compressions), (
+            encodes[:3]
+        )
+        assert plain.stat().st_size > data_bytes // 2, plain.stat().st_size
+        assert stored.stat().st_size < data_bytes // 4, stored.stat().st_size
+
+    @requires_remote
+    def test_refused_where_the_receiver_cannot_do_v2(self, rig):
+        """A receiver on an old btrfs-progs is named with its version and its
+        host, by ``doctor`` beforehand and by the run, nothing is sent, and the
+        same run with the option off succeeds.
+
+        btrfs's own refusal would have come from the receive, after the stream
+        had started to cross the wire, naming neither the host nor the
+        requirement."""
+        from btrfs_backup_ng.core.compressed_send import (
+            ENCODED_WRITE_KERNEL,
+            MIN_BTRFS_PROGS,
+        )
+
+        version, remote_kernel, spec = self._remote_versions()
+        assert version is not None, "the remote's btrfs-progs version was not read"
+        if _at_least(version, MIN_BTRFS_PROGS):
+            pytest.skip(
+                f"the remote's btrfs-progs {_shown(version)} can receive stream "
+                "v2; nothing to refuse"
+            )
+        loc = self._ssh_location(rig, "btrfs-cd-old")
+        dest = f"{rig.remote_base}/btrfs-cd-old"
+        cfg = self._compressed_config(
+            rig, rig.root / "cfg-cd-old.toml", f'path = "{loc}"', "t3cdo-"
+        )
+
+        refusal = (
+            f"btrfs-progs {_shown(version)} on {spec} cannot receive send stream "
+            f"v2: it needs btrfs-progs {_shown(MIN_BTRFS_PROGS)} or newer on the "
+            "receiver."
+        )
+        doctor = self._doctor_says(rig, cfg)
+        assert refusal in doctor.get("error", []), doctor
+
+        refused = rig.cli("run", config=cfg)
+
+        out = refused.stdout + refused.stderr
+        assert refused.returncode != 0, out
+        # The console wraps its lines; the message is compared as one line.
+        said = " ".join(out.split())
+        assert refusal in said, out
+        assert "unrecognized option" not in said
+        assert self._remote_subvolumes(dest) == [], (
+            "something landed on the remote although the send was refused"
+        )
+        if not _at_least(_first_version(remote_kernel), ENCODED_WRITE_KERNEL):
+            assert f"Linux {remote_kernel} on {spec} has no encoded writes" in said, out
+
+        plain = rig.write_config(
+            rig.root / "cfg-cd-old-plain.toml",
+            f'path = "{loc}"\nssh_sudo = true',
+            prefix="t3cdop-",
+        )
+        control = rig.cli("run", config=plain)
+        assert control.returncode == 0, control.stdout + control.stderr
+        landed = self._remote_subvolumes(dest)
+        assert landed, "the control backup, without the option, landed nothing"
+        assert all(name.startswith("t3cdop-") for name in landed), landed

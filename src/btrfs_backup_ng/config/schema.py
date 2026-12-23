@@ -462,6 +462,12 @@ class GlobalConfig:
         verbose: Enable verbose output
         btrfs_debug: Run btrfs send and receive with -vv and log every line
             they print at DEBUG; implies DEBUG logging
+        compressed_data: Run every btrfs send with --compressed-data, so extents
+            compressed on the filesystem cross the wire as they are stored.
+            Send stream v2; off by default. Nothing is added to btrfs receive.
+            Needs btrfs-progs 6.0+ on the sender and every receiver and Linux
+            6.0+ on the sender; checked before a transfer, over ssh where a
+            side is remote.
     """
 
     snapshot_dir: str = ".snapshots"
@@ -479,6 +485,7 @@ class GlobalConfig:
     quiet: bool = False
     verbose: bool = False
     btrfs_debug: bool = False
+    compressed_data: bool = False
 
 
 @dataclass

@@ -121,6 +121,7 @@ exclude = [
 ]
 
 [tool.basedpyright]
+extraPaths = ["src"]
 pythonVersion = "3.11"
 typeCheckingMode = "standard"
 reportMissingImports = false

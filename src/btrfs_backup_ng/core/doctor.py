@@ -309,6 +309,14 @@ class Doctor:
         )
         self._register_check(
             DiagnosticCheck(
+                name="stream_v2_support",
+                category=DiagnosticCategory.CONFIG,
+                description="Every side can do send stream v2 (compressed_data)",
+                check_func=self._check_stream_v2_support,
+            )
+        )
+        self._register_check(
+            DiagnosticCheck(
                 name="raw_target_tools",
                 category=DiagnosticCategory.CONFIG,
                 description="Raw target tools (GPG, compression) are available",
@@ -928,6 +936,147 @@ class Doctor:
                         },
                     )
                 )
+        return findings
+
+    def _check_stream_v2_support(self) -> list[DiagnosticFinding]:
+        """With ``compressed_data`` on, can every side do send stream v2?
+
+        The question a transfer asks before a byte moves
+        (``core.operations._require_stream_v2_support``), asked of every
+        configured side at once: this host, which sends, receives into local
+        targets and restores raw streams, and each ssh:// target, which
+        receives. A raw target only stores the stream. A remote that cannot be
+        asked is said to be unchecked, not counted as a pass.
+        """
+        from .compressed_send import describe, local_host, send_problems
+
+        findings: list[DiagnosticFinding] = []
+        if not self.config or not getattr(
+            self.config.global_config, "compressed_data", False
+        ):
+            return findings
+
+        remedy = (
+            "Upgrade btrfs-progs on the named host (and Linux, where it sends), "
+            "or set [global] compressed_data = false. Until then every transfer "
+            "is refused before anything is sent."
+        )
+        here = local_host()
+        problems = send_problems(here)
+        for problem in problems:
+            findings.append(
+                DiagnosticFinding(
+                    category=DiagnosticCategory.CONFIG,
+                    severity=DiagnosticSeverity.ERROR,
+                    check_name="stream_v2_support",
+                    message=problem,
+                    details={"hint": remedy},
+                )
+            )
+        if not problems:
+            findings.append(
+                DiagnosticFinding(
+                    category=DiagnosticCategory.CONFIG,
+                    severity=DiagnosticSeverity.OK,
+                    check_name="stream_v2_support",
+                    message=(
+                        f"This host can send stream v2: btrfs-progs "
+                        f"{describe(here.progs)}, Linux {here.kernel}"
+                    ),
+                )
+            )
+
+        volume_filter = getattr(self, "_volume_filter", None)
+        asked: set[str] = set()
+        for volume in self.config.get_enabled_volumes():
+            if volume_filter and volume.path != volume_filter:
+                continue
+            for target in volume.targets:
+                try:
+                    scheme = parse_target(target.path)
+                except Exception:  # noqa: BLE001 - reported by target_reachability
+                    continue
+                destination = scheme.ssh_destination
+                if scheme.kind is not TargetKind.SSH or not destination:
+                    continue
+                if destination in asked:
+                    continue
+                asked.add(destination)
+                findings.extend(
+                    self._stream_v2_findings_for(
+                        destination,
+                        scheme.port or getattr(target, "ssh_port", None),
+                        getattr(target, "ssh_key", None),
+                        remedy,
+                    )
+                )
+        return findings
+
+    def _stream_v2_findings_for(
+        self,
+        destination: str,
+        port: int | None,
+        identity_file: str | None,
+        remedy: str,
+    ) -> list[DiagnosticFinding]:
+        """What one ssh:// target says about receiving stream v2."""
+        from .compressed_send import (
+            describe,
+            receive_kernel_advisory,
+            receive_problems,
+        )
+
+        try:
+            from ..sshutil.diagnose import remote_btrfs_host
+
+            host, reason = remote_btrfs_host(destination, port, identity_file)
+        except Exception as e:  # noqa: BLE001 - inability to check is not a pass
+            host, reason = None, str(e)
+        if host is None:
+            return [
+                DiagnosticFinding(
+                    category=DiagnosticCategory.CONFIG,
+                    severity=DiagnosticSeverity.WARN,
+                    check_name="stream_v2_support",
+                    message=(
+                        f"Could not ask {destination} for its btrfs-progs "
+                        f"version: compressed_data needs 6.0 or newer there"
+                    ),
+                    details={"hint": reason},
+                )
+            ]
+        findings = [
+            DiagnosticFinding(
+                category=DiagnosticCategory.CONFIG,
+                severity=DiagnosticSeverity.ERROR,
+                check_name="stream_v2_support",
+                message=problem,
+                details={"hint": remedy},
+            )
+            for problem in receive_problems(host)
+        ]
+        advisory = receive_kernel_advisory(host)
+        if advisory is not None:
+            findings.append(
+                DiagnosticFinding(
+                    category=DiagnosticCategory.CONFIG,
+                    severity=DiagnosticSeverity.WARN,
+                    check_name="stream_v2_support",
+                    message=advisory,
+                )
+            )
+        if not findings:
+            findings.append(
+                DiagnosticFinding(
+                    category=DiagnosticCategory.CONFIG,
+                    severity=DiagnosticSeverity.OK,
+                    check_name="stream_v2_support",
+                    message=(
+                        f"{destination} can receive stream v2: btrfs-progs "
+                        f"{describe(host.progs)}"
+                    ),
+                )
+            )
         return findings
 
     def _check_compression_programs(self) -> list[DiagnosticFinding]:

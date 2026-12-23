@@ -11,10 +11,11 @@ import shlex
 import stat
 import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, cast
 
 from .. import __util__, lifecycle
 from ..endpoint.raw_metadata import StructureVerdict
@@ -27,11 +28,21 @@ from .chunked_transfer import (
     ChunkedTransferManager,
     TransferManifest,
 )
+from .compressed_send import (
+    COMPRESSED_DATA_FLAG,
+    BtrfsHost,
+    receive_kernel_advisory,
+    receive_problems,
+    send_problems,
+)
 from .space import (
     DEFAULT_SAFETY_MARGIN_PERCENT,
     check_space_availability,
     format_space_check,
 )
+
+if TYPE_CHECKING:
+    from ..sshutil.lock import RemoteLockManager
 
 logger = logging.getLogger(__name__)
 
@@ -161,6 +172,8 @@ def _send_snapshot(
 
     # Verify destination path is accessible
     _ensure_destination_exists(destination_endpoint)
+    # Before a byte moves: a compressed send needs stream v2 on both sides.
+    _require_stream_v2_support(snapshot, destination_endpoint)
 
     # Pre-flight space check (enabled by default, can be disabled with options)
     check_space = options.get("check_space", True)
@@ -987,7 +1000,10 @@ def _estimate_transfer_size(snapshot, parent) -> Optional[SizeEstimate]:
     measurement it always had.
     """
     endpoint = getattr(snapshot, "endpoint", None)
-    measure = getattr(endpoint, "measure_transfer_size", None)
+    measure = cast(
+        "Callable[[Any, Any], Optional[SizeEstimate]] | None",
+        getattr(endpoint, "measure_transfer_size", None),
+    )
     if callable(measure):
         return measure(snapshot, parent)
     parent_path = str(parent.get_path()) if parent is not None else None
@@ -1129,6 +1145,94 @@ def _ensure_destination_exists(destination_endpoint) -> None:
             "Mount it, check the path for a typo, or create the directory "
             "yourself. Nothing was created."
         )
+
+
+#: Stream v2 advisories this process has already given. A receiver that will
+#: decompress the data does so for every snapshot of a chain; it is told once.
+_STREAM_V2_ADVISED: set[str] = set()
+
+
+def _btrfs_host_of(endpoint: Any) -> Optional[BtrfsHost]:
+    """The machine ``endpoint`` runs ``btrfs`` on (``stream_v2_host``), or None
+    where it runs none -- a raw store -- or cannot say, as a stand-in cannot.
+
+    Asked by attribute: a layout's receiver (``core.layout``) passes the
+    question on to the endpoint it proxies.
+    """
+    ask = getattr(endpoint, "stream_v2_host", None)
+    if not callable(ask):
+        return None
+    host = ask()
+    return host if isinstance(host, BtrfsHost) else None
+
+
+def _require_stream_v2_support(snapshot, destination_endpoint) -> None:
+    """Refuse a transfer in send stream v2, before a byte moves, where a side
+    cannot do it.
+
+    A stream is v2 when the endpoint that owns the snapshot puts
+    ``--compressed-data`` on ``btrfs send`` (``send_flags``; the same flags on
+    every route, an ssh:// target's own pipeline included). The side that runs
+    ``btrfs send`` then needs btrfs-progs 6.0+ and Linux 6.0+, and the side
+    that runs ``btrfs receive`` btrfs-progs 6.0+ (``btrfs-send(8)``;
+    ``core.compressed_send``). A receiver whose kernel has no encoded writes is
+    told, once, that it will decompress the data, and the transfer goes on.
+
+    A raw SOURCE runs no send: whether its stream is v2 was decided when it was
+    written, whatever this run's setting says, and is read from the stream
+    itself (``stored_stream_is_v2``). That decodes the start of the stream, so
+    it is read only where the answer can change something: a receiver that
+    cannot take v2, or that would decompress it.
+    """
+    source = getattr(snapshot, "endpoint", None)
+    stored_stream_is_v2 = getattr(source, "stored_stream_is_v2", None)
+
+    problems: list[str] = []
+    advisory: Optional[str] = None
+    if callable(stored_stream_is_v2):
+        receiver = _btrfs_host_of(destination_endpoint)
+        if receiver is None:
+            return
+        problems = receive_problems(receiver)
+        advisory = receive_kernel_advisory(receiver)
+        if not problems and advisory is None:
+            return
+        if stored_stream_is_v2(snapshot) is not True:
+            return
+        advice = (
+            "Upgrade btrfs-progs on the named hosts: turning compressed_data off "
+            "cannot convert an existing v2 stream."
+        )
+    else:
+        flags = getattr(source, "send_flags", None)
+        if not (isinstance(flags, list) and COMPRESSED_DATA_FLAG in flags):
+            return
+        sender = _btrfs_host_of(source)
+        if sender is not None:
+            problems.extend(send_problems(sender))
+        receiver = _btrfs_host_of(destination_endpoint)
+        if receiver is not None:
+            problems.extend(receive_problems(receiver))
+            advisory = receive_kernel_advisory(receiver)
+        advice = (
+            "Upgrade btrfs-progs (and, where it sends, Linux) on the named hosts, "
+            "or turn compressed_data off."
+        )
+
+    if advisory is not None and advisory not in _STREAM_V2_ADVISED:
+        _STREAM_V2_ADVISED.add(advisory)
+        logger.warning("%s", advisory)
+    if not problems:
+        return
+    raise __util__.AbortError(
+        "\n".join(
+            [
+                "This transfer uses send stream v2, and a side cannot do it:",
+                *(f"  - {problem}" for problem in problems),
+                advice,
+            ]
+        )
+    )
 
 
 def _do_direct_pipe_transfer(
@@ -2842,7 +2946,7 @@ def _received_artifact_of(destination_endpoint, snapshot) -> str:
     return _destination_subvolume(destination_endpoint, source_path)
 
 
-def _lock_store_of(destination_endpoint):
+def _lock_store_of(destination_endpoint: Any) -> Optional["RemoteLockManager"]:
     """The manager over the store ``destination_endpoint``'s receiving locks
     live in, or None where it has none to offer: an endpoint without a lock
     store, or a stand-in."""
@@ -2850,7 +2954,9 @@ def _lock_store_of(destination_endpoint):
     if not callable(manager_of):
         return None
     try:
-        return manager_of()
+        # The attribute is the endpoint's factory for its own manager; the
+        # cast states what it hands out, for the callers that read the clock.
+        return cast("RemoteLockManager", manager_of())
     except Exception as e:  # noqa: BLE001 - no store is an answer, reported by the caller
         logger.debug("No lock store for %s: %s", destination_endpoint, e)
         return None
@@ -2951,7 +3057,8 @@ def _clear_leftover_slot(destination_endpoint, snapshot_num) -> None:
     written = incoming_sub if found == "SUBVOL" else incoming_dir
     store = _lock_store_of(destination_endpoint)
     age = store.age_of(written) if store is not None else None
-    if age is None:
+    # No store is no clock: the same refusal as an age that could not be read.
+    if store is None or age is None:
         raise __util__.SnapshotTransferError(
             f"{incoming_dir} is there, and when it was last written could not be "
             f"read against the target's clock, so it cannot be told from a receive "
@@ -3468,6 +3575,13 @@ def _create_snapper_snapshot_wrapper(snapper_snapshot, destination_endpoint=None
             "source": snapper_snapshot.subvolume_path,
             "path": snapper_snapshot.subvolume_path.parent,
             "snap_prefix": "",
+            # `btrfs send` runs from THIS endpoint; the setting was threaded to
+            # the destination, the endpoint the commands build.
+            "compressed_data": bool(
+                destination_endpoint.config.get("compressed_data", False)
+                if destination_endpoint is not None
+                else False
+            ),
         }
     )
 

@@ -32,6 +32,15 @@ parallel_targets = 3    # Max concurrent target transfers per volume
 quiet = false           # Suppress non-essential output
 verbose = false         # Enable verbose output
 
+# Send filesystem-compressed data without decompressing it (implies stream v2).
+# Use btrfs-progs 6.0 or newer on the sender and every receiver, and Linux 6.0
+# or newer on the sending host; both sides are checked before a transfer, and
+# a side that cannot do it is named. No receive option is needed. Raw streams
+# written with this option contain v2 and need btrfs-progs 6.0 or newer to
+# restore. This is global only, independent of a target's
+# compress setting; there is no fallback to an uncompressed stream.
+compressed_data = false
+
 # Transfer limits. A transfer that is moving data is succeeding, so there is NO
 # wall-clock limit by default; faults are caught by measuring bytes instead. A
 # fixed deadline is a guess about link speed times dataset size, and the old

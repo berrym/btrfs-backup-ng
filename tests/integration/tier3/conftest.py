@@ -635,6 +635,7 @@ def lifecycle(
     prefix,
     extra_args=(),
     restore_args=(),
+    root_args=(),
     env=None,
     snapper=False,
 ):
@@ -650,7 +651,10 @@ def lifecycle(
 
     ``extra_args`` go to verify AND restore (the ssh options both need);
     ``restore_args`` go to the restore alone, for options verify does not take
-    such as the transport compression of the restore leg. ``env`` is handed to
+    such as the transport compression of the restore leg. ``root_args`` go
+    before the verify and restore subcommands: the root options, such as
+    ``--compressed-data``, that an operator gives a command which is handed a
+    location rather than the configuration. ``env`` is handed to
     every CLI call, so an encrypted cell's throwaway keyring or passphrase
     reaches the product the way an operator's would.
     """
@@ -665,7 +669,9 @@ def lifecycle(
     results["incremental_rc"] = r2.returncode
     results["incremental_out"] = (r2.stdout + r2.stderr)[-2000:]
 
-    rv = rig.cli("verify", location, "--prefix", prefix, *extra_args, env=env)
+    rv = rig.cli(
+        *root_args, "verify", location, "--prefix", prefix, *extra_args, env=env
+    )
     results["verify_rc"] = rv.returncode
     results["verify_out"] = (rv.stdout + rv.stderr)[-2000:]
 
@@ -683,6 +689,7 @@ def lifecycle(
     # first one's restored artifacts.
     dest = rig.src / f"restored-{config.stem}"
     rr = rig.cli(
+        *root_args,
         "restore",
         location,
         str(dest),

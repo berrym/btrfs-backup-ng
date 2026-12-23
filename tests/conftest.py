@@ -509,6 +509,26 @@ def the_stop_flag_ends_with_the_test():
     lifecycle._STOP.clear()
 
 
+@pytest.fixture(autouse=True)
+def stream_v2_answers_end_with_the_test():
+    """Forget, around each test, what the process learned about send stream v2.
+
+    The program reads this host's btrfs-progs once per process
+    (``core.compressed_send.local_host``) and tells a receiver that it will
+    decompress the data once (``core.operations._STREAM_V2_ADVISED``). A test
+    that stands in for the versions, or counts the advisories, would otherwise
+    hand its answers to every later test.
+    """
+    from btrfs_backup_ng.core import operations
+    from btrfs_backup_ng.core.compressed_send import local_host
+
+    local_host.cache_clear()
+    operations._STREAM_V2_ADVISED.clear()
+    yield
+    local_host.cache_clear()
+    operations._STREAM_V2_ADVISED.clear()
+
+
 @pytest.fixture
 def tmp_config_dir(tmp_path):
     """Create a temporary config directory."""

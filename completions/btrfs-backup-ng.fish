@@ -23,6 +23,7 @@ complete -c btrfs-backup-ng -s v -l verbose -d 'Enable verbose output'
 complete -c btrfs-backup-ng -s q -l quiet -d 'Suppress non-essential output'
 complete -c btrfs-backup-ng -l debug -d 'Enable debug output'
 complete -c btrfs-backup-ng -l btrfs-debug -d 'Run btrfs send and receive with -vv and log every line they print, one per file operation; implies --debug. Same as [global] btrfs_debug'
+complete -c btrfs-backup-ng -l compressed-data -d 'Run btrfs send with --compressed-data: data that is compressed on the filesystem is sent as stored, in send stream v2. Needs btrfs-progs 6.0 or later on every sender and receiver and Linux 6.0 or later on the sender; checked before anything is sent. Same as [global] compressed_data'
 complete -c btrfs-backup-ng -s V -l version -d 'Show version and exit'
 complete -c btrfs-backup-ng -s c -l config -d 'Path to configuration file' -r -F
 
