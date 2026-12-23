@@ -894,12 +894,20 @@ class TestWhatDoctorAsksOfTheHost:
         monkeypatch.setattr(
             remote_source, "readiness", lambda endpoint, v: ["the store is root's"]
         )
+        asked = []
+
+        def relay(endpoint, v, method_of, open_target):
+            asked.append([t.path for t in v.targets])
+            return {"ssh://other/backup": "other asks for a sudo password"}
+
+        monkeypatch.setattr(remote_source, "relay_problems", relay)
         found = self._doctor(volume, object())._check_volume_paths()
         assert [f.severity for f in found] == [doctor.DiagnosticSeverity.ERROR] * 2
-        assert "is not supported yet" in found[0].message
-        assert found[1].message == "the store is root's"
+        assert found[0].message == "the store is root's"
+        assert found[1].message == "other asks for a sudo password"
+        assert asked == [["ssh://other/backup"]]
         monkeypatch.setattr(remote_source, "readiness", lambda endpoint, v: [])
-        volume.targets = [TargetConfig(path="/backup")]
+        monkeypatch.setattr(remote_source, "relay_problems", lambda *a: {})
         (fine,) = self._doctor(volume, object())._check_volume_paths()
         assert fine.severity is doctor.DiagnosticSeverity.OK
 
@@ -1111,35 +1119,3 @@ class TestOpeningIt:
         )
         assert built.config["backup_source"] is True
         assert built._no_write_test() is True
-
-
-class TestATargetOnAnotherHostToo:
-    """The one pair not served: its stream would pass from one ssh
-    connection into another through this machine."""
-
-    @pytest.mark.parametrize(
-        "target, served",
-        [
-            ("/backup/far", True),
-            ("raw:///backup/far", True),
-            ("raw+ssh://nas/backup/far", True),
-            ("ssh://nas/backup/far", False),
-        ],
-    )
-    def test_which_targets_are_served(self, target, served):
-        volume = _volume()
-        volume.targets = [TargetConfig(path=target)]
-        said = remote_source.unserved_targets(volume)
-        assert (said == []) is served
-        if served:
-            common.refuse_remote_to_remote(volume, volume.targets[0])
-        else:
-            assert target in said[0] and "is not supported yet" in said[0]
-            with pytest.raises(__util__.AbortError, match="is not supported yet"):
-                common.refuse_remote_to_remote(volume, volume.targets[0])
-
-    def test_a_volume_on_this_machine_sends_anywhere(self):
-        volume = VolumeConfig(path="/srv/data")
-        volume.targets = [TargetConfig(path="ssh://nas/backup/far")]
-        assert remote_source.unserved_targets(volume) == []
-        common.refuse_remote_to_remote(volume, volume.targets[0])

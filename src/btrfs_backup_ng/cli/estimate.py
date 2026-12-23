@@ -23,7 +23,7 @@ from ..core.estimate import (
     print_estimate,
 )
 from ..core import remote_source
-from ..core.target import TargetKind, parse_target
+from ..core.target import parse_target
 from ..core.space import (
     DEFAULT_SAFETY_MARGIN_PERCENT,
     SpaceCheck,
@@ -158,10 +158,6 @@ def _estimate_from_config(args: argparse.Namespace, volume_path: str) -> int:
             # never backed up has no snapshot directory yet, and so nothing
             # to estimate; listing a directory that is not there would fail
             # instead of finding nothing.
-            if parse_target(target.path).kind is TargetKind.SSH:
-                raise __util__.AbortError(
-                    remote_source.target_refusal(volume, target.path)
-                )
             try:
                 source_ep, present = open_remote_source(volume, source_options)
             except __util__.AbortError:

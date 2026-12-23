@@ -1304,9 +1304,8 @@ def _volume_readiness_problems(volume: Any) -> list[str]:
 
     if remote_source.is_remote(volume):
         # Nothing on this machine says anything about it, and `validate`
-        # opens no connection (`doctor` does). What is known without one is
-        # which of its targets `run` will refuse.
-        return remote_source.unserved_targets(volume)
+        # opens no connection (`doctor` does).
+        return []
     try:
         return __util__.backup_volume_problems(
             str(volume.path),

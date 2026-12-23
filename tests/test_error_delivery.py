@@ -403,6 +403,8 @@ def test_send_snapshot_wraps_valueerror(monkeypatch):
     )
     dest = MagicMock()
     dest.config = {"path": "/dest"}
+    # A destination on this machine: the one the send is started for here.
+    dest._is_remote = False
 
     monkeypatch.setattr(ops, "_ensure_destination_exists", lambda *a, **k: None)
     monkeypatch.setattr(ops, "_cleanup_processes", lambda *a, **k: None)

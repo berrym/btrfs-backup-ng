@@ -18,7 +18,7 @@ from .common import (
     btrfs_debug_enabled,
     dry_run_snapshot_dir_problems,
     local_volume_path,
-    refuse_remote_to_remote,
+    relay_refusals,
     open_remote_source,
     resolve_snapshot_dir,
     assert_target_mounted,
@@ -102,8 +102,6 @@ def execute_transfer(args: argparse.Namespace) -> int:
                 print("  Would transfer to:")
                 for target in volume.targets:
                     print(f"    -> {target.path}")
-                for problem in remote_source.unserved_targets(volume):
-                    print(f"    WOULD BE REFUSED -- {problem}")
             else:
                 print("  (no targets configured)")
         return 0
@@ -194,12 +192,20 @@ def execute_transfer(args: argparse.Namespace) -> int:
 
             logger.info("  Found %d snapshot(s)", len(snapshots))
 
+            relay_refused = relay_refusals(
+                volume,
+                source_endpoint,
+                endpoint_kwargs,
+                getattr(args, "compress", None),
+            )
+
             # Transfer to each target
             for target in volume.targets:
                 try:
                     # Check mount requirement for local targets
                     assert_target_mounted(target.path, target.require_mount)
-                    refuse_remote_to_remote(volume, target)
+                    if target.path in relay_refused:
+                        raise __util__.AbortError(relay_refused[target.path])
 
                     dest_kwargs = dict(endpoint_kwargs)
                     thread_ssh_target_config(dest_kwargs, target)

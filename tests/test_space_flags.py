@@ -209,6 +209,8 @@ def _spy_send_snapshot(monkeypatch, options):
     snap.endpoint.send.side_effect = OSError("stop after preflight decision")
     dest = MagicMock()
     dest.config = {"path": "/dest"}
+    # A destination on this machine: the one the send is started for here.
+    dest._is_remote = False
 
     with pytest.raises(__util__.SnapshotTransferError):
         ops.send_snapshot(snap, dest, options=options)

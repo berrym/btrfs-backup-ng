@@ -338,8 +338,13 @@ volume names its own. \fBsource = "snapper"\fR is refused.
 \fBrun\fR, \fBsnapshot\fR, \fBtransfer\fR, \fBprune\fR,
 \fBestimate --volume\fR, \fBlist\fR and \fBstatus\fR work on such a
 volume over ssh: the snapshot is taken on its host, sent from there and pruned
-there. Its targets are a local btrfs directory, \fBraw://\fR and
-\fBraw+ssh://\fR; an \fBssh://\fR target is refused for it by name.
+there. Its targets are a local btrfs directory, \fBraw://\fR,
+\fBraw+ssh://\fR and \fBssh://\fR. To an \fBssh://\fR target the stream goes
+from the volume's host to the target's through this machine, which stores
+nothing; with \fBcompress\fR it is compressed on the volume's host and
+decompressed on the target's. Both hosts must run \fBsudo btrfs\fR without a
+password, and the compressor must be installed on the volume's host. A target
+for which that does not hold is refused by name before a snapshot is taken.
 \fBmigrate-history\fR and \fBrestore --in-place\fR work on this machine's
 filesystem only and refuse it.
 .PP

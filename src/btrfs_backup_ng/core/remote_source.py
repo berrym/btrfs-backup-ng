@@ -17,10 +17,12 @@ from __future__ import annotations
 
 import posixpath
 import shlex
+from functools import partial
 import subprocess
-from typing import Any
+from typing import Any, Callable, Optional
 
 from .. import __util__
+from ..__logger__ import logger
 
 __all__ = [
     "check",
@@ -31,8 +33,8 @@ __all__ = [
     "readiness",
     "refusal",
     "state_of",
-    "target_refusal",
-    "unserved_targets",
+    "relay_problems",
+    "relayed_targets",
 ]
 
 #: What can be done with a volume on another host, for the refusals.
@@ -65,30 +67,142 @@ def refusal(volume: Any, what: str) -> str:
     )
 
 
-def target_refusal(volume: Any, target_path: str) -> str:
-    """Why a target on another host is not served for a volume on another
-    host: the one pair whose stream would pass from one ssh connection into
-    another through this machine, which is not built yet."""
-    return (
-        f"{target_path} is a target on another host for {volume.path}, a "
-        "volume on another host. A transfer from one host to another through "
-        "this machine is not supported yet; a local target, raw:// and "
-        "raw+ssh:// are. Nothing was transferred to it."
-    )
-
-
-def unserved_targets(volume: Any) -> list[str]:
-    """The refusal for each of the volume's targets that is not served, known
-    from the configuration alone."""
+def relayed_targets(volume: Any) -> list[Any]:
+    """The volume's targets whose stream passes from one host to another
+    through this machine: the ``ssh://`` targets of a volume on another
+    host."""
     from .target import TargetKind, parse_target
 
     if not is_remote(volume):
         return []
     return [
-        target_refusal(volume, target.path)
+        target
         for target in getattr(volume, "targets", None) or []
         if parse_target(target.path).kind is TargetKind.SSH
     ]
+
+
+def _asks_for_a_password(endpoint: Any) -> bool:
+    """Whether `sudo btrfs` on the endpoint's host asks for a password.
+
+    Asked with the command the documented sudoers rule grants, and only
+    where the endpoint elevates at all. True only where sudo itself says so:
+    a host that could not be reached, or has no sudo, did not ask for a
+    password, and is refused by whatever opens it for the transfer, in its
+    own words.
+    """
+    if not endpoint.config.get("ssh_sudo"):
+        return False
+    done = endpoint._exec_remote_command(
+        # In the words this reads: sudo answers in the language of the
+        # account it is asked from.
+        ["env", "LC_ALL=C", "sudo", "-n", "btrfs", "--version"],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if done.returncode == 0:
+        return False
+    said = _text(getattr(done, "stderr", b"")).lower()
+    return "password is required" in said or "terminal is required" in said
+
+
+def _close(endpoint: Any) -> None:
+    """End the connection of an endpoint opened to be asked a question."""
+    manager = getattr(endpoint, "ssh_manager", None)
+    if manager is None:
+        return
+    try:
+        manager.stop_master()
+    except Exception as e:  # noqa: BLE001 - nothing depends on it
+        logger.debug("Could not close the connection to %s: %s", endpoint, e)
+
+
+def _lacks(endpoint: Any, program: str) -> bool:
+    """Whether the host says the program is not installed. Its answer is
+    read, not a status: a shell gives 1 or 127 for a program it does not
+    find, and a host that could not be asked gives a status too."""
+    found = f"command -v {shlex.quote(program)} >/dev/null 2>&1"
+    done = endpoint._exec_remote_command(
+        ["sh", "-c", f"{found} && echo found || echo lacking"],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    return _text(getattr(done, "stdout", b"")).strip() == "lacking"
+
+
+def relay_problems(
+    endpoint: Any,
+    volume: Any,
+    method_of: Callable[[Any], Optional[str]],
+    open_target: Callable[[Any], Any],
+) -> dict[str, str]:
+    """Why a target on another host would be refused for a volume on another
+    host, by the target's path. Asked before a snapshot is taken.
+
+    The stream of such a pair is sent by the volume's host and received by
+    the target's, and this machine passes it on. Neither end may ask for a
+    sudo password: the one route that supplies one builds its send on this
+    machine. A compressed stream is compressed on the volume's host, so the
+    compressor has to be there.
+
+    ``method_of`` gives a target's compression, ``open_target`` an endpoint
+    on it, which is prepared, asked one question and closed. A target that
+    cannot be opened is not a refusal of this kind: opening it for the
+    transfer reports that, for that target alone.
+    """
+    from ..endpoint.ssh import relay_needs_passwordless_sudo
+    from .transfer import COMPRESSION_PROGRAMS
+
+    targets = relayed_targets(volume)
+    if not targets:
+        return {}
+    host = host_of(volume)
+
+    def of_the_source(question: Callable[[], bool]) -> bool:
+        try:
+            return question()
+        except Exception as e:  # noqa: BLE001 - reported by the transfer
+            logger.debug("Could not ask %s: %s", host, e)
+            return False
+
+    source_asks = of_the_source(lambda: _asks_for_a_password(endpoint))
+    found: dict[str, str] = {}
+    for target in targets:
+        if source_asks:
+            found[target.path] = relay_needs_passwordless_sudo(host)
+            continue
+        method = method_of(target) or "none"
+        program = (
+            COMPRESSION_PROGRAMS[method]["check"]
+            if method in COMPRESSION_PROGRAMS
+            else None
+        )
+        if program and of_the_source(partial(_lacks, endpoint, str(program))):
+            found[target.path] = (
+                f"compress = {method!r} for {target.path} needs {program} on "
+                f"{host}: a stream that goes from one host to another is "
+                f"compressed where it is sent, and {program} is not installed "
+                "there. Install it, or transfer to this target uncompressed. "
+                "Nothing was transferred."
+            )
+            continue
+        far = None
+        try:
+            # Prepared, so that it connects as the transfer will: with the
+            # agent, the key and the password fallback of its configuration.
+            far = open_target(target)
+            far.prepare()
+            if _asks_for_a_password(far):
+                found[target.path] = relay_needs_passwordless_sudo(far.hostname)
+        except Exception as e:  # noqa: BLE001 - reported when it is opened
+            # Not this refusal, and not the volume's: the target fails as any
+            # target that cannot be opened does, when it is opened.
+            logger.debug("Could not ask %s about sudo: %s", target.path, e)
+        finally:
+            _close(far)
+    return found
 
 
 def _text(value: Any) -> str:

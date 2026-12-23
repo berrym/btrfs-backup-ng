@@ -39,9 +39,9 @@ The importer will:
 - Translate retention policies
 - Convert SSH targets (`backend btrfs-progs-sudo` → `ssh_sudo = true`)
 - Carry a `volume ssh://host/...` or `volume host:/...` over as a volume on another host, with its
-  `ssh_user`, `ssh_identity`, `ssh_port` and backend; such a volume is backed
-  up to a local target, `raw://` and `raw+ssh://`, and a target on another host
-  is refused for it
+  `ssh_user`, `ssh_identity`, `ssh_port` and backend; a target on another host
+  is sent to from the volume's host through this machine, and both hosts must
+  then run `sudo btrfs` without a password
 - Warn about common btrbk pitfalls
 - Suggest improvements
 
