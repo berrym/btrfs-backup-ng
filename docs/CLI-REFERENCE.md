@@ -1365,7 +1365,7 @@ btrfs-backup-ng /home /mnt/backup/home
 btrfs-backup-ng /home ssh://backup@server:/backups/home
 
 # With options
-btrfs-backup-ng --ssh-sudo --num-snapshots 10 /home ssh://user@host:/backup
+btrfs-backup-ng /home ssh://user@host:/backup --ssh-sudo --num-snapshots 10
 
 # A subvolume on another host (the source comes first)
 btrfs-backup-ng ssh://backup@web/srv/data /mnt/backup/web --ssh-sudo -p web-
